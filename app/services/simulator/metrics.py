@@ -615,3 +615,11 @@ def get_queue_cdf(df_pax: pd.DataFrame, bin_width: float = 1.0) -> pd.DataFrame:
         "cum_count": cum_count,
         "cum_pct": cum_count / cum_count[-1] * 100,
     })
+
+def wait_stats(cdf):
+    e = np.r_[cdf["queue_time_bin_start"].iloc[0], cdf["queue_time_bin_end"].values].astype(float)
+    n = cdf["cum_count"].values.astype(float); p = np.r_[0.0, n / n[-1]]
+    r = {"mean": (np.diff(p) * (e[:-1] + e[1:]) / 2).sum()}
+    r.update({f"p{int(q*100)}": np.interp(q, p, e) for q in (0.5, 0.9, 0.95, 0.99)})
+    r["P(W>15)"] = 1 - np.interp(15, e, p)
+    return r

@@ -11,11 +11,190 @@ from matplotlib.colors import ListedColormap, BoundaryNorm
 from matplotlib.collections import LineCollection
 from matplotlib.patches import Patch
 from matplotlib.lines import Line2D
-import app.services.simulation_batch as sb
 from app.services.coverage_dp import effective_grid
+from app.services.fluid_approx import capacity_per_slot
 import json
 
 GREY, ORANGE, RED, WHITE = "#9e9e9e", "#00b70f", "#ff0000", "#ffffff"
+
+def _shifts_label(schedule):
+    lens = pd.Series([(pd.Timestamp(e) - pd.Timestamp(s)) / pd.Timedelta(hours=1) for v in schedule.values() for s, e in v]).round(2)
+    counts = lens.value_counts().sort_index()
+    return " + ".join(f"{n}×{h:g}h" for h, n in counts.items()) or "no shifts"
+
+def plot_day(server_schedule, 
+             curves, 
+             demand_grid=None, 
+             labels=None, 
+             demand_grid_eff=None, 
+             sim_timeline=None, sim_kpis=None,
+             title_prefix="", queue_max=None):
+    
+    col = dict(covered=GREY, idle=RED, uncovered=ORANGE)
+    for c in ("time", "demand", "processing"):
+        if c not in curves:
+            raise ValueError(f"curves needs a column {c!r}")
+    tv = pd.to_datetime(curves["time"]).reset_index(drop=True)
+    bm = (tv.iloc[1] - tv.iloc[0]) / pd.Timedelta(minutes=1)
+    x0 = mdates.date2num(tv)
+    width = bm / 1440
+    x_edges = np.append(x0, x0[-1] + width)
+    sched = {str(k): v for k, v in server_schedule.items()}
+ 
+    # ---- grid
+    D = D_ref = None
+    if demand_grid is not None or demand_grid_eff is not None:
+        D_ref = None if demand_grid is None else np.asarray(demand_grid, dtype=float)
+        D = np.asarray(demand_grid_eff if demand_grid_eff is not None else demand_grid, dtype=float)   # grid that is coloured
+        if D_ref is not None and D_ref.shape != D.shape:
+            raise ValueError("demand_grid and demand_grid_eff must have the same shape")
+        if labels is None:
+            raise ValueError("labels is required with a demand grid")
+        rows = [str(l) for l in labels]
+        if D.shape[0] != len(rows):
+            raise ValueError(f"the grid has {D.shape[0]} rows, labels {len(rows)}")
+        if D.shape[1] > len(tv):
+            raise ValueError(f"the grid has {D.shape[1]} columns, curves only {len(tv)} rows")
+        if D_ref is not None and demand_grid_eff is None:
+            D_ref = None
+    else:
+        rows = [str(l) for l in sched]
+    unknown = set(sched) - set(rows)
+    if unknown:
+        raise ValueError(f"lanes {sorted(unknown)} of server_schedule are not in labels")
+    n_rows = max(len(rows), 1)
+    has_q, has_sim = "queue_end" in curves, sim_timeline is not None and len(sim_timeline) > 0
+ 
+    fig, (ax, ax2, ax3) = plt.subplots(3, 1, sharex=True, figsize=(10, 0.25 * n_rows + 4.5),
+                                       gridspec_kw={"height_ratios": [2, 2, 2]})
+    # ---- panel 1: grid (if any) and blocks
+    if D is not None:
+        T = D.shape[1]
+        cov = np.zeros(D.shape, bool)
+        for c, lab in enumerate(rows):
+            for s, e in sched.get(lab, []):
+                cov[c] |= ((tv.iloc[:T] >= pd.Timestamp(s)) & (tv.iloc[:T] < pd.Timestamp(e))).to_numpy()
+        xg, edge = x0[:T], dict(edgecolor="lightgray", linewidth=0.3)
+        for c in range(n_rows):
+            d, k = D[c], cov[c]
+            ax.bar(xg, np.where(k, d, 0), width=width, bottom=c, align="edge", color=col["covered"], **edge)
+            ax.bar(xg, np.where(k, 1 - d, 0), width=width, bottom=c + np.where(k, d, 0), align="edge", color=col["idle"], **edge)
+            ax.bar(xg, np.where(~k, d, 0), width=width, bottom=c, align="edge", color=col["uncovered"], **edge)
+            ax.bar(xg, np.where(~k, 1 - d, 0), width=width, bottom=c + np.where(~k, d, 0), align="edge", color=WHITE, **edge)
+        if D_ref is not None:                                  # original (not inherited) demand of each row, outlined
+            xe_g = np.append(xg, xg[-1] + width)
+            segs = []
+            for c in range(n_rows):
+                v = np.where(D_ref[c] > 1e-9, D_ref[c], 0.0)
+                above = D_ref[c + 1] > 1e-9 if c + 1 < n_rows else np.zeros(T, dtype=bool)
+                for k in range(T):
+                    if v[k] <= 0 or (v[k] >= 1 - 1e-9 and above[k]):
+                        continue
+                    segs.append([(xe_g[k], c + v[k]), (xe_g[k + 1], c + v[k])])
+                vv = np.concatenate([[0.0], v, [0.0]])
+                for k in range(T + 1):
+                    if vv[k] != vv[k + 1]:
+                        segs.append([(xe_g[k], c + vv[k]), (xe_g[k], c + vv[k + 1])])
+            ax.add_collection(LineCollection(segs, colors="black", linewidths=0.8, zorder=4))
+    multi_length = len({round((pd.Timestamp(e) - pd.Timestamp(s)) / pd.Timedelta(hours=1), 3) for v in sched.values() for s, e in v}) > 1
+    for r, lab in enumerate(rows):
+        for s, e in sched.get(lab, []):
+            a, b = mdates.date2num(pd.Timestamp(s)), mdates.date2num(pd.Timestamp(e))
+            if D is None:
+                ax.add_patch(Rectangle((a, r + 0.1), b - a, 0.8, fc=GREY, ec="black", lw=1.2, alpha=0.85))
+                ax.text((a + b) / 2, r + 0.5, f"{(b - a) * 24:g}h", ha="center", va="center", fontsize=8, color="white")
+            else:
+                ax.add_patch(Rectangle((a, r), b - a, 1, fill=False, edgecolor="black", linewidth=1.6))
+                if multi_length:
+                    ax.text((a + b) / 2, r + 0.5, f"{(b - a) * 24:g}h", ha="center", va="center", fontsize=8)
+    ax.set_ylim(0, n_rows); ax.set_yticks(np.arange(n_rows) + 0.5)                # row 0 (highest priority) at the bottom
+    ax.set_yticklabels([f"server {l}" for l in rows])
+    if D is not None:
+        handles = [Patch(color=col["covered"], label="demand covered"), Patch(color=col["idle"], label="idle capacity"),
+                   Patch(color=col["uncovered"], label="demand uncovered")]
+        if D_ref is not None:
+            handles.append(Line2D([0], [0], color="black", lw=0.8, label="original layer demand"))
+        ax.legend(handles=handles, loc="upper right", fontsize=6.5, handlelength=1.2, borderpad=0.4, labelspacing=0.3)
+ 
+    # ---- panel 2: demand and processing (pax per slot)
+    dem, proc = curves["demand"].to_numpy(float), curves["processing"].to_numpy(float)
+    within = np.minimum(dem, proc)
+    pct = within.sum() / dem.sum() if dem.sum() > 0 else float("nan")
+    ax2.stairs(within, x_edges, baseline=0, fill=True, color="royalblue", alpha=0.35, linewidth=0,
+               label=f"demand within capacity ({pct:.1%})")
+    ax2.stairs(dem, x_edges, label="arrivals", color="royalblue", linewidth=1.5)
+    ax2.stairs(proc, x_edges, label="capacity (scheduled servers)", color="tab:green", linewidth=1.5)
+    ax2.set_ylabel(f"passengers / {bm:g} min"); ax2.legend(fontsize=6.5, loc="upper right", handlelength=1.2, borderpad=0.4, labelspacing=0.3)
+ 
+    # ---- panel 3: queue (left axis) and processing rate (right axis)
+    ax3b = ax3.twinx()
+    handles = []
+    fl_q = curves["queue_end"].to_numpy(float) if has_q else None
+    if has_sim:
+        tl = sim_timeline.copy(); tl["time_bin"] = pd.to_datetime(tl["time_bin"])
+        tl = tl[tl["time_bin"].dt.date == tv.iloc[0].date()].sort_values("time_bin")
+        tb = mdates.date2num(tl["time_bin"])
+        sim_bin = float((tl["time_bin"].iloc[1] - tl["time_bin"].iloc[0]) / pd.Timedelta(minutes=1)) if len(tl) > 1 else bm
+        pick = lambda base: f"{base}_median" if f"{base}_median" in tl else f"{base}_mean"
+        stat = "median" if "queue_length_median" in tl else "mean"
+        if "queue_length_p5" in tl and "queue_length_p95" in tl:
+            ax3.fill_between(tb, tl["queue_length_p5"], tl["queue_length_p95"], step="post", color="tab:red", alpha=0.12, linewidth=0)
+        l1, = ax3.step(tb, tl[pick("queue_length")], where="post", color="tab:red", linewidth=1.5, label=f"queue sim ({stat}, p5&p95)")
+        handles.append(l1)
+        if has_q:
+            l1b, = ax3.step(x_edges[:-1], fl_q, where="post", color="black", linewidth=1.1, linestyle="--", label="queue fluid")
+            handles.append(l1b)
+        p_col = pick("processing_rate")
+        if p_col in tl:
+            if "processing_rate_p5" in tl and "processing_rate_p95" in tl:
+                ax3b.fill_between(tb, tl["processing_rate_p5"], tl["processing_rate_p95"], step="post", color="tab:green", alpha=0.2, linewidth=0)
+            l2, = ax3b.step(tb, tl[p_col], where="post", color="tab:green", linewidth=1.5, label=f"processing rate sim ({stat}, p5&p95)")
+            handles.append(l2)
+        if "theoretical_processing_rate" in tl:
+            l3, = ax3b.step(tb, tl["theoretical_processing_rate"], where="post", color="tab:green", linewidth=1, linestyle="--",
+                            label="theoretical processing rate")
+            handles.append(l3)
+        ax3b.set_ylabel(f"processing rate (pax / {sim_bin:g} min)")
+    else:
+        if has_q:
+            ax3.stairs(fl_q, x_edges, color="tab:red", linewidth=1.5)
+            handles.append(Line2D([0], [0], color="tab:red", lw=1.5, label="queue (fluid)"))
+        rate = proc + (curves["drain"].to_numpy(float) if "drain" in curves else 0.0)
+        ax3b.stairs(rate, x_edges, color="tab:green", linewidth=1.5)
+        handles.append(Line2D([0], [0], color="tab:green", lw=1.5, label="processing rate" + (" (with drain)" if "drain" in curves else "")))
+        ax3b.set_ylabel(f"processing rate (pax / {bm:g} min)")
+    ax3.set_ylabel("queue (pax)"); ax3.set_ylim(0, queue_max); ax3b.set_ylim(bottom=0)
+    ax3b.legend(handles=handles, fontsize=6.5, loc="upper right", handlelength=1.2, borderpad=0.4, labelspacing=0.3)
+ 
+    for a_ in (ax, ax2, ax3):
+        a_.xaxis.set_major_locator(mdates.HourLocator())
+        a_.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+        a_.xaxis.set_minor_locator(mdates.MinuteLocator(byminute=range(0, 60, 15)))
+        a_.set_axisbelow(True); a_.grid(axis="x", which="major", alpha=0.4)
+    day_start = tv.iloc[0].normalize()                                           # always the whole day (00:00 - 24:00) at least
+    ax.set_xlim(day_start, max(day_start + pd.Timedelta(days=1), tv.iloc[-1] + (tv.iloc[1] - tv.iloc[0])))
+ 
+    sim_txt = ""
+    if sim_kpis is not None and len(sim_kpis):
+        k = sim_kpis.iloc[0]
+        if "qtime_mean" in k:
+            sim_txt = f" | qtime = {k['qtime_mean']:.2f} min" + (f" (p50 {k['qtime_p50']:.1f}, p95 {k['qtime_p95']:.1f})" if "qtime_p50" in k and "qtime_p95" in k else "")
+    title = f"L: {_shifts_label(sched)} | coverage = {pct:.1%}{sim_txt}"
+    fig.suptitle(f"{title_prefix} {title}" if title_prefix else title, fontsize=10)
+    fig.autofmt_xdate(rotation=90)
+    fig.tight_layout()
+    plt.show()
+
+
+
+
+
+
+
+
+
+
+
 
 def coverage_mask(blocks, labels, shape):
     """Boolean (n_rows, T) mask of covered cells."""
@@ -86,13 +265,19 @@ def shifts_label(blocks, bin_minutes):
 
 def plot_blocks(D, blocks, labels, time_values, theta, bin_minutes,
                 metrics=None, demand_curve=None, processing_curve=None,
-                show_second=True, df_timeline=None, df_kpis=None, title_prefix="", queue_max=None, D_ref=None):
+                show_second=True, df_timeline=None, queue_cdf=None, title_prefix="", queue_max=None, D_ref=None,
+                arrivals=None, rate_by_label=None, curves_unit="lanes"):
     D = np.asarray(D, dtype=np.float64)
     labels = list(labels)
     time_values = pd.to_datetime(pd.Series(list(time_values))).reset_index(drop=True)
     n_rows, T = D.shape
     if len(time_values) != T:
         raise ValueError(f"time_values has {len(time_values)} entries, D has {T} bins")
+
+    if arrivals is not None and rate_by_label is not None:
+        demand_curve = np.asarray(arrivals, dtype=float)[:T]
+        processing_curve = capacity_per_slot(blocks, rate_by_label, T)
+        curves_unit = "pax"
 
     cov, _, _ = coverage_from_arrays(D, blocks, labels, theta)
     # D = griglia su cui sono disegnate le barre; il totale è sempre la domanda reale
@@ -173,10 +358,10 @@ def plot_blocks(D, blocks, labels, time_values, theta, bin_minutes,
 
         ax2.stairs(within, x_edges, baseline=0, fill=True, color='royalblue', alpha=0.35,
            linewidth=0, label=f"demand within capacity ({pct:.1%})")
-        ax2.stairs(dem, x_edges, label="demand", color="royalblue", linewidth=1.5)
-        ax2.stairs(proc, x_edges, label="processing", color="tab:green", linewidth=1.5)
-        ax2.set_ylabel("lanes (demand in\nserver-equivalents)")
-        ax2.legend(loc="upper right", fontsize=6.5, handlelength=1.2, borderpad=0.4, labelspacing=0.3)
+        pax = curves_unit == "pax"
+        ax2.stairs(dem, x_edges, label="arrivals" if pax else "demand", color="royalblue", linewidth=1.5)
+        ax2.stairs(proc, x_edges, label="capacity (scheduled servers)" if pax else "processing", color="tab:green", linewidth=1.5)
+        ax2.set_ylabel(f"passengers / {bin_minutes:g} min" if pax else "lanes (demand in\nserver-equivalents)")
 
     if ax3 is not None:
         tl = df_timeline.sort_values("time_bin")
@@ -223,13 +408,12 @@ def plot_blocks(D, blocks, labels, time_values, theta, bin_minutes,
         a.grid(axis="x", which="major", alpha=0.4)
     slot_txt = f"{coverage:.1%}" if coverage is not None else "n/a"
     sim = {}
-    if df_kpis is not None and len(df_kpis) > 0:
-        sim = df_kpis.iloc[0].to_dict()
-    elif metrics is not None:
-        sim = metrics
-    sim_txt = ""
-    if "qtime_mean" in sim:
-        sim_txt = f" | qtime = {sim['qtime_mean']:.2f} min"
+    if queue_cdf is not None and len(queue_cdf) > 0:
+        ws = wait_stats(queue_cdf)
+        sim_txt = f" | qtime = {ws['mean']:.2f} min (p50 {ws['p50']:.1f}, p95 {ws['p95']:.1f})"
+    else:
+        sim_txt = ""
+
     title = (f"L: {shifts_label(blocks, bin_minutes)} | theta = {theta_label(theta)} | "
              f"coverage = {slot_txt}{sim_txt}")
 
@@ -238,7 +422,7 @@ def plot_blocks(D, blocks, labels, time_values, theta, bin_minutes,
     fig.tight_layout()
     plt.show()
 
-def plot_allocation(res, show_second=True, df_timeline=None, df_kpis=None, queue_max=None):
+def plot_allocation(res, show_second=True, df_timeline=None, queue_cdf=None, queue_max=None):
     tv = pd.to_datetime(res.df_curves["time"]).reset_index(drop=True)
     D_plain = np.asarray(res.demand_grid, dtype=np.float64)
     D_eff = np.asarray(getattr(res, "demand_grid_eff", res.demand_grid), dtype=np.float64)
@@ -249,8 +433,8 @@ def plot_allocation(res, show_second=True, df_timeline=None, df_kpis=None, queue
     plot_blocks(D_eff, blocks, res.server_labels, tv, res.theta, res.bin_minutes,
                 demand_curve=res.df_curves["demand"].to_numpy()[:T],
                 processing_curve=res.df_curves["processing"].to_numpy()[:T],
-                df_timeline=df_timeline, df_kpis=df_kpis, show_second=show_second,
-                queue_max=queue_max, D_ref=D_ref)
+                df_timeline=df_timeline, queue_cdf=queue_cdf, show_second=show_second,
+                queue_max=queue_max, D_ref=D_ref, curves_unit="pax")
 
 def plot_run_from_row(row, D, labels, time_values, bin_minutes, queue_max, demand_curve=None,
                       rate_by_label=None, show_second=True, check=False, show_queue=True,

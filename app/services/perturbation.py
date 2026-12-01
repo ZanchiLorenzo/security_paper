@@ -66,7 +66,7 @@ def coverage_from_blocks(planner, res, blocks: dict, inherit: bool = True) -> di
             covered += c
             idle += float(l) - c
             objective += c - theta_rows[r] * l
-    return dict(covered_demand=covered, idle_capacity=idle, coverage_sum=covered / float(D.sum()), objective=objective)
+    return dict(covered_demand=covered, objective=objective)
 
 def _slotwise(demand, processing) -> float:
     """True coverage: sum_t min(demand_t, processing_t) / sum_t demand_t."""

@@ -5,6 +5,8 @@ from dataclasses import dataclass, replace
 from bisect import bisect_right
 import numpy as np
 
+DRAIN_LABEL = "drain"
+
 class SimulationState:
     def __init__(self, start_dt):
         self.start_dt = start_dt
@@ -90,14 +92,16 @@ class QueueSimulationSinglequeue:
     - every server label exists in server_registry;
     - passengers already contain arrival_min and flight_departure_min.
  
-    drain_queue=True: when the last interval ends, its servers are not closed: they stay open until the queue is empty
-    (and serve the passengers arriving after the closure, if any), so every passenger is eventually served and nobody
-    is left "unserved". The queue time of the late passengers is part of the results. If the last interval has no
-    servers there is nobody to drain the queue and the flag has no effect.
-    drain_queue=False: closure is final, the passengers still waiting are the unserved ones.
+    drain_rate (pax per hour), None = no drain:
+    - given: when the last server closes (end of the last interval with servers) a drain server opens. It serves one passenger
+      at a time, in FIFO order, with a deterministic service time of 60 / drain_rate minutes, so the queue is served at a
+      constant rate whatever the servers that were open. It serves the passengers still waiting and the ones arriving later,
+      so every passenger is eventually served. The drain is not a lane: it is not in the server registry, it does not count
+      in the capacity of the results, and its passengers have server_id == DRAIN_LABEL.
+    - None: closure is final, the passengers still waiting are the unserved ones.
     """
 
-    def __init__(self, all_pax, intervals, server_registry, start_dt, seed, drain_queue=True):
+    def __init__(self, all_pax, intervals, server_registry, start_dt, seed, drain_rate=None):
         self.all_pax = sorted(all_pax, key=lambda x: x.arrival_min)
         self.intervals = sorted(intervals, key=lambda interval: interval.start)
         self.server_registry = server_registry
@@ -129,7 +133,9 @@ class QueueSimulationSinglequeue:
             for interval in self.intervals
         ]
  
-        self.drain_queue = bool(drain_queue) and len(self._interval_label_sets[-1]) > 0
+        if drain_rate is not None and drain_rate <= 0:
+            raise ValueError("drain_rate must be positive (pax per hour) or None.")
+        self.drain_rate = drain_rate
         self._capacity_schedule = self._build_capacity_schedule()
     
     
@@ -176,18 +182,20 @@ class QueueSimulationSinglequeue:
  
         This also handles gaps between intervals: at the end of an interval,
         capacity becomes zero unless another interval starts at the same time.
-        With drain_queue the last interval never ends: its servers stay open to empty the queue.
+        With a drain rate, from the end of the last interval with servers the only server is the drain.
         """
         changes = {}
-        last = len(self.intervals) - 1
  
-        for i, (interval, labels) in enumerate(zip(
-            self.intervals,
-            self._interval_label_sets,
-        )):
+        for interval, labels in zip(self.intervals, self._interval_label_sets):
             changes[interval.start] = labels
-            if not (self.drain_queue and i == last):
-                changes[interval.end] = frozenset()
+            changes[interval.end] = frozenset()
+
+        if self.drain_rate is not None:
+            with_servers = [iv for iv, labels in zip(self.intervals, self._interval_label_sets) if labels]
+            if with_servers:
+                drain_start = max(iv.end for iv in with_servers)
+                changes = {t: labels for t, labels in changes.items() if t < drain_start}
+                changes[drain_start] = frozenset({DRAIN_LABEL})
  
         schedule = []
  
@@ -234,7 +242,7 @@ class QueueSimulationSinglequeue:
         target_labels = set(target_labels)
 
         state.target_server_labels = target_labels
-        state.target_capacity = len(target_labels)
+        state.target_capacity = len(target_labels - {DRAIN_LABEL})
 
         # First remove servers no longer scheduled, when currently idle.
         servers_to_remove = (
@@ -282,7 +290,7 @@ class QueueSimulationSinglequeue:
         state.record_queue(sim_minute=env.now, variation=1)
  
         # Passenger arriving at or after final closure (with drain_queue the servers are still there).
-        if not self.drain_queue and env.now >= self.last_interval_end_min:
+        if self.drain_rate is None and env.now >= self.last_interval_end_min:
             state.pax_data.append(pax)
             return
  
@@ -339,9 +347,9 @@ class QueueSimulationSinglequeue:
         A loop is used to handle the rare boundary case where a server token
         becomes available exactly when that server is no longer scheduled.
  
-        With drain_queue there is no closure: wait for a server for as long as it takes.
+        With a drain rate there is no closure: wait for a server (the drain, at the latest) for as long as it takes.
         """
-        if self.drain_queue:
+        if self.drain_rate is not None:
             while True:
                 server_label = str((yield servers.get()))
                 if self._server_is_scheduled(server_label=server_label, sim_minute=env.now):
@@ -388,6 +396,10 @@ class QueueSimulationSinglequeue:
  
         Intervals are interpreted as [start, end).
         """
+
+        if server_label == DRAIN_LABEL:
+            return True
+    
         current_dt = (
             self.start_dt
             + dt.timedelta(minutes=float(sim_minute))
@@ -406,7 +418,7 @@ class QueueSimulationSinglequeue:
  
         interval = self.intervals[interval_index]
  
-        if current_dt >= interval.end and not (self.drain_queue and interval_index == len(self.intervals) - 1):
+        if current_dt >= interval.end:
             return False
  
         return (
@@ -424,6 +436,9 @@ class QueueSimulationSinglequeue:
         )
 
     def _sample_processing_time(self, server_label: str,) -> float:
+        if server_label == DRAIN_LABEL:                                    # constant drain rate: deterministic service
+            return 60.0 / self.drain_rate
+
         params = self.server_registry_by_label.get(str(server_label))
 
         if params is None:

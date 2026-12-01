@@ -2,13 +2,14 @@ import pandas as pd
 import numpy as np
 import datetime as dt
 from pathlib import Path
-import requests
-import re
-import json
+from typing import Any, Union
+import os
 from app.services.utils import parse_schedule_time, assign_profile
 from app.services.entities import Flight
-from app.services.arrival_flow import get_arrival_sampler
-from collections import defaultdict
+from app.services.predictive import predict_pax
+from app.services.arrival_flow import get_arrival_sampler, load_arrival_flow
+from app.services.samplers import expected_arrivals
+
 import logging
 logger = logging.getLogger(__name__)
 
@@ -108,6 +109,37 @@ def preprocess_schedule_FLR(dflt: pd.DataFrame, profile_specs: dict = None) -> p
     dflt["flight_type"] = dflt.apply(assign_profile, axis=1, profile_specs=profile_specs)
 
     return dflt
+
+def get_flights(
+    schedule: pd.DataFrame,
+    pax_model_path: str,
+    arrival_model: Union[str, os.PathLike, Any],
+    ) -> tuple[pd.Series, list[Flight]]:
+    """
+    Expected arrivals at security for the flights in schedule (already filtered, e.g. one day).
+
+    arrival_model: path to the arrival flow (.pt) or the flow already loaded with load_arrival_flow;
+                   pass the loaded flow when calling this in a loop, so it is loaded only once.
+    Returns (arrivals, flight_demand): pax per bin as a pd.Series on a DatetimeIndex, and the list of Flight
+    objects (with their arrival samplers) needed by the simulator. Both are empty if there are no flights.
+    """
+    empty = (pd.Series(dtype=float, index=pd.DatetimeIndex([])), [])
+
+    if schedule.empty:
+        logger.warning("Schedule DataFrame is empty: no expected arrivals")
+        return empty
+
+    if isinstance(arrival_model, (str, os.PathLike)):
+        arrival_model = load_arrival_flow(arrival_model)
+
+    schedule_pred = predict_pax(df=schedule.copy(), path=pax_model_path)
+    flight_demand = build_flight_demand(schedule_pred, arrival_model=arrival_model)
+    if not flight_demand:
+        logger.warning("No flights left after build_flight_demand: no expected arrivals")
+        return empty
+
+    arrivals = expected_arrivals(flight_demand)
+    return arrivals, flight_demand
 
 # registry preprocessing
 
