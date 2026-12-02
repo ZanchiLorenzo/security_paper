@@ -216,10 +216,11 @@ def solve_weekly_milp(arrivals: pd.DataFrame, server_registry: dict, lengths, we
     if time_limit:
         opt.config.time_limit = float(time_limit)
         opt.highs_options["time_limit"] = float(time_limit)
-    quiet = logging.getLogger("highs_quiet"); quiet.setLevel(logging.CRITICAL)
-    opt.config.solver_output_logger = quiet
+    if not verbose:                                            # otherwise the solver log goes to stdout (stream_solver)
+        quiet = logging.getLogger("highs_quiet"); quiet.setLevel(logging.CRITICAL)
+        opt.config.solver_output_logger = quiet
     t0 = time.time()
-    res = opt.solve(m, load_solutions=False)                   # check the termination before loading
+    res = opt.solve(m, load_solutions=False, tee=bool(verbose))                   # check the termination before loading
     tc = res.solver.termination_condition
     if tc == pyo.TerminationCondition.infeasible:
         raise RuntimeError("MILP infeasible: with these budgets and lanes the queue cannot be empty at midnight")
@@ -286,42 +287,3 @@ def solve_weekly_milp(arrivals: pd.DataFrame, server_registry: dict, lengths, we
                 n_integers=len(idx), solve_seconds=time.time() - t0)
     return WeeklyMILPResult(windows=windows, schedules=schedules, df_curves=curves, labels=labels, demand_grid=grids,
                             demand_grid_eff=grids_eff, rates=rates, info=info)
-
-
-# ----------------------------------------------------------------------------- check
-def check_with_fluid(res: WeeklyMILPResult, arrivals: pd.DataFrame, drain_rate: Optional[float] = None,
-                     refine: int = 15) -> pd.DataFrame:
-    """
-    Independent check of the MILP: the capacity of every slot is rebuilt from the schedules (lane rates and window times, not from
-    the model; rates = res.rates) on the full-day grid of `arrivals`, and the mean wait is recomputed with fluid_approx.fluid_stats (drain_rate in pax per hour, default None: the
-    queue is empty at midnight by construction, so the drain is not used). Returns one row per day plus a row 'all' (weighted by pax):
-        pax, milp_wait (area under df_curves queue_end / pax), fluid_wait (recomputed), diff, diff_pct, plus the fluid p50, p90,
-        p95, P(W>15).
-    The two means agree up to the trapezoid (the MILP slightly over-estimates when the queue empties inside a slot).
-    """
-    import app.services.fluid_approx as fa
-    rates = res.rates
-    tod = pd.TimedeltaIndex(arrivals.columns)
-    dt = float((tod[1] - tod[0]) / pd.Timedelta(minutes=1))
-    rows = []
-    for day in arrivals.index:
-        a = arrivals.loc[day].to_numpy(float)
-        t = day + tod
-        cap = np.zeros(len(tod))
-        for lab, ivs in res.schedules[day].items():
-            for s, e in ivs:
-                cap[np.asarray((t >= pd.Timestamp(s)) & (t < pd.Timestamp(e)))] += rates[str(lab)]
-        st = fa.fluid_stats(a, cap, dt, refine=refine, drain_rate=drain_rate)
-        c = res.df_curves[day]
-        q = c["queue_end"].to_numpy(float)
-        area = dt * float(np.sum(0.5 * (np.concatenate([[0.0], q[:-1]]) + q)))
-        pax = float(a.sum())
-        rows.append(dict(day=day, pax=pax, milp_wait=area / pax if pax else np.nan, fluid_wait=st["mean"],
-                         fluid_p50=st["p50"], fluid_p90=st["p90"], fluid_p95=st["p95"], fluid_P15=st["P(W>15)"]))
-    out = pd.DataFrame(rows).set_index("day")
-    w = out["pax"]
-    tot = {c: float(np.average(out[c], weights=w)) for c in out.columns if c != "pax"}
-    out.loc["all"] = {"pax": float(w.sum()), **tot}
-    out["diff"] = out["milp_wait"] - out["fluid_wait"]
-    out["diff_pct"] = 100 * out["diff"] / out["fluid_wait"]
-    return out

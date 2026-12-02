@@ -7,7 +7,8 @@ counts every passenger. Without drain_rate the lanes open in the last open slot 
 
     capacity_per_slot(blocks, rates, T)            pax per slot the open lanes can process
     fluid_wait(arrivals, capacity, bin_minutes)    mean wait of all passengers [min]  (drain_rate: pax per hour, see _substeps)
-    fluid_stats(arrivals, capacity, bin_minutes)   mean, p50, p90, p95, p99, P(W>15) of the wait (same keys as wait_stats)
+    fluid_stats(arrivals, capacity, bin_minutes)   total, mean, p50, p95, P(W>15) of the wait
+    fluid_stats_of_schedule(schedule, arrivals, day, rates)   the same, from a schedule {label: [(start, end)]} (MILP or pipeline)
     fluid_diagnostics(arrivals, capacity, ...)     DataFrame: arrivals, capacity, queue at the end of each slot
     fluid_from_result(res)                         mean wait and diagnostics, straight from a PlannerResults (res.df_curves)
 
@@ -16,7 +17,7 @@ blocks = {label: [(start_slot, length_slots), ...]},  rates = {label: pax per sl
 import numpy as np
 import pandas as pd
 
-WAIT_QS = (50, 90, 95, 99)
+WAIT_QS = (50, 95)
 
 def capacity_per_slot(blocks, rates, T):
     """pax per slot the open lanes can process (rates: {label: pax per slot})."""
@@ -115,20 +116,40 @@ def fluid_wait(arrivals, capacity, bin_minutes, refine=15, drain_rate=None):
 
 def fluid_stats(arrivals, capacity, bin_minutes, refine=15, drain_rate=None):
     """
-    Same keys as wait_stats: mean, p50, p90, p95, p99, P(W>15) of the wait [min] of the fluid FIFO queue
-    (passenger-weighted distribution over the arrival times). All nan if nobody arrives, inf if no lane is ever open
-    (P(W>15)=1). drain_rate as in fluid_wait. The fluid wait depends only on the arrival time, so the upper percentiles underestimate a stochastic
-    queue: read them as a ranking, not as absolute values.
+    Wait [min] of the fluid FIFO queue (passenger-weighted distribution over the arrival times):
+        total      sum of the waits of all the passengers [pax * min] (the objective of the weekly MILP)
+        mean       total / passengers [min]
+        p50, p95   median and 95th percentile of the wait [min]
+        P(W>15)    share of the passengers that wait more than 15 min (0-1)
+    drain_rate as in fluid_wait. Nobody arrives: total = 0, the others nan. Arrivals and no lane ever open: everything inf (P(W>15) = 1).
+    The fluid wait depends only on the arrival time, so the percentiles underestimate a stochastic queue: read them as a ranking.
     """
-    keys = ["mean", "p50", "p90", "p95", "p99", "P(W>15)"]
     wait, w = _wait_profile(arrivals, capacity, bin_minutes, refine, drain_rate)
     if w.size == 0:
-        return dict.fromkeys(keys, float("nan"))
-    q = _wquantile(wait, w, WAIT_QS)
-    out = {"mean": float(np.average(wait, weights=w))}
-    out.update({f"p{p}": float(v) for p, v in zip(WAIT_QS, q)})
-    out["P(W>15)"] = float(w[wait > 15].sum() / w.sum())
-    return out
+        return {"total": 0.0, "mean": float("nan"), "p50": float("nan"), "p95": float("nan"), "P(W>15)": float("nan")}
+    p50, p95 = _wquantile(wait, w, WAIT_QS)
+    total = float(np.dot(wait, w))
+    return {"total": total, "mean": total / float(w.sum()), "p50": float(p50), "p95": float(p95),
+            "P(W>15)": float(w[wait > 15].sum() / w.sum())}
+
+def fluid_stats_of_schedule(schedule, arrivals, day, rates, refine=15, drain_rate=None):
+    """
+    fluid_stats of a schedule, whatever produced it (weekly MILP, DP pipeline, manual edits).
+    schedule : {lane label: [(start, end), ...]} of `day` (e.g. res.schedules[day] or res.server_schedule[day]); a slot is served
+               by a lane if the slot start lies inside one of its windows
+    arrivals : DataFrame days x slots (columns = slot start as time of day, e.g. security_class.arrivals_by_day)
+    day      : row of `arrivals`
+    rates    : {lane label: pax per slot} (e.g. planner.rate_by_label)
+    Returns the dict of fluid_stats: total, mean, p50, p95, P(W>15).
+    """
+    tod = pd.TimedeltaIndex(arrivals.columns)
+    bin_minutes = float((tod[1] - tod[0]) / pd.Timedelta(minutes=1))
+    t = pd.Timestamp(day) + tod
+    cap = np.zeros(len(tod))
+    for label, windows in schedule.items():
+        for start, end in windows:
+            cap[np.asarray((t >= pd.Timestamp(start)) & (t < pd.Timestamp(end)))] += rates[str(label)]
+    return fluid_stats(arrivals.loc[day].to_numpy(dtype=float), cap, bin_minutes, refine, drain_rate)
 
 def fluid_diagnostics(arrivals, capacity, bin_minutes=None, refine=15, drain_rate=None):
     """

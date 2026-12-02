@@ -27,7 +27,7 @@ def plot_day(server_schedule,
              demand_grid=None, 
              labels=None, 
              demand_grid_eff=None, 
-             sim_timeline=None, sim_kpis=None,
+             sim_timeline=None, sim_metrics=None,
              title_prefix="", queue_max=None):
     
     col = dict(covered=GREY, idle=RED, uncovered=ORANGE)
@@ -175,10 +175,8 @@ def plot_day(server_schedule,
     ax.set_xlim(day_start, max(day_start + pd.Timedelta(days=1), tv.iloc[-1] + (tv.iloc[1] - tv.iloc[0])))
  
     sim_txt = ""
-    if sim_kpis is not None and len(sim_kpis):
-        k = sim_kpis.iloc[0]
-        if "qtime_mean" in k:
-            sim_txt = f" | qtime = {k['qtime_mean']:.2f} min" + (f" (p50 {k['qtime_p50']:.1f}, p95 {k['qtime_p95']:.1f})" if "qtime_p50" in k and "qtime_p95" in k else "")
+    if sim_metrics:                                   # dict of metrics.wait_metrics
+        sim_txt = f" | wait = {sim_metrics['mean']:.2f} min (p50 {sim_metrics['p50']:.1f}, p95 {sim_metrics['p95']:.1f})"
     title = f"L: {_shifts_label(sched)} | coverage = {pct:.1%}{sim_txt}"
     fig.suptitle(f"{title_prefix} {title}" if title_prefix else title, fontsize=10)
     fig.autofmt_xdate(rotation=90)

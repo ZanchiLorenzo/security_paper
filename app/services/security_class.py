@@ -152,7 +152,7 @@ class SecurityPlanner:
         first_server   : None/False = no fixed server; True = the first server is open for the whole day;
                          (start, end) = open only in that window of every day (e.g. ("04:30", "24:00")).
                          It is fixed: not part of the allocation (the budgets do not count it), but it counts as an
-                         open lane for the rows above it. The other windows lie inside its operating hours.
+                         open lane for the rows above it.
         time_limit     : seconds for the allocation MILP
 
         Three steps: (1) value curves of the rows, one DP per day, (2) one MILP for all the days that decides how many
@@ -300,9 +300,9 @@ class SecurityPlanner:
 @dataclasses.dataclass
 class SimulatorResults:
     df_timeline: pd.DataFrame
-    df_kpis: pd.DataFrame
+    # df_kpis: pd.DataFrame
+    kpis_dict: dict
     df_pax: pd.DataFrame
-    df_queue_cdf: pd.DataFrame
 
 @dataclasses.dataclass(frozen=True)
 class SimulationTask:
@@ -411,11 +411,13 @@ class SecuritySimulator:
         # run the simulations for all scenarios
         self._run_simulations()
 
+        kpis_dict = metrics.wait_metrics(self.df_pax) if not self.df_pax.empty else {}
+
         return SimulatorResults(
             df_timeline=self.df_timeline,
-            df_kpis=self.df_kpis,
+            # df_kpis=self.df_kpis,
             df_pax=self.df_pax,
-            df_queue_cdf=self.df_queue_cdf
+            kpis_dict=kpis_dict
         )
     
     def _run_simulations(self):
@@ -424,9 +426,8 @@ class SecuritySimulator:
             empty = self.add_run_metadata(pd.DataFrame())
 
             self.df_timeline = empty.copy()
-            self.df_kpis = empty.copy()
+            # self.df_kpis = empty.copy()
             self.df_pax = empty.copy()
-            self.df_queue_cdf = metrics.get_queue_cdf(pd.DataFrame())
             return
 
         # launch parallel processing for the simulation tasks
@@ -447,13 +448,13 @@ class SecuritySimulator:
         )
 
         # Aggregate and format KPIs
-        df_kpis_scen = pd.DataFrame([r["kpis"].to_dict() for r in all_results])
-        self.df_kpis = (
-            self.add_run_metadata(
-                self._aggregate_kpis(df_kpis_scen)
-            )
-            .reset_index(drop=True)
-        )
+        # df_kpis_scen = pd.DataFrame([r["kpis"].to_dict() for r in all_results])
+        # self.df_kpis = (
+        #     self.add_run_metadata(
+        #         self._aggregate_kpis(df_kpis_scen)
+        #     )
+        #     .reset_index(drop=True)
+        # )
 
         # Aggregate and format passenger data
         pax_list = [r["df_pax"] for r in all_results if not r["df_pax"].empty]
@@ -468,8 +469,6 @@ class SecuritySimulator:
             self.df_pax = self.add_run_metadata(df_pax)
         else:
             self.df_pax = self.add_run_metadata(pd.DataFrame())
-
-        self.df_queue_cdf = metrics.get_queue_cdf(self.df_pax)
 
     def add_run_metadata(self, df: pd.DataFrame) -> pd.DataFrame:
         df = df.assign(

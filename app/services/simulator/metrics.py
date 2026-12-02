@@ -583,43 +583,18 @@ def build_empty_simulation_result(seed, intervals, timebin) -> dict:
         "df_queue_cdf": pd.DataFrame(),
     }
 
-def get_queue_cdf(df_pax: pd.DataFrame, bin_width: float = 1.0) -> pd.DataFrame:
+def wait_metrics(df_pax: pd.DataFrame) -> dict:
     """
-    Compute the empirical cumulative distribution (CDF) of queue times,
-    binned at bin_width.
+    Same metrics as fluid_approx.fluid_stats, from the passengers of the simulation (df_pax of SimulatorResults):
+        total      sum of the queue times, averaged over the scenarios [pax * min]
+        mean       total queue time of all the scenarios / passengers of all the scenarios [min]
+        p50, p95   median and 95th percentile of the queue time of all the passengers of all the scenarios together [min]
+        P(W>15)    share of those passengers that wait more than 15 min (0-1)
+    queue_time = service start - arrival. Every passenger must be served (use a drain_rate), otherwise the wait is not defined.
     """
-    empty = pd.DataFrame(columns=[
-        "queue_time_bin_start", "queue_time_bin_end", "cum_count", "cum_pct",
-    ])
-
-    if df_pax.empty or "queue_time" not in df_pax.columns:
-        return empty
-
-    queue_times = df_pax["queue_time"].dropna().to_numpy(dtype=float)
-
-    if queue_times.size == 0:
-        return empty
-
-    max_time = queue_times.max()
-    bin_edges = np.arange(0, max_time + bin_width, bin_width)
-
-    if bin_edges[-1] <= max_time:
-        bin_edges = np.append(bin_edges, bin_edges[-1] + bin_width)
-
-    counts, edges = np.histogram(queue_times, bins=bin_edges)
-    cum_count = np.cumsum(counts)
-
-    return pd.DataFrame({
-        "queue_time_bin_start": edges[:-1],
-        "queue_time_bin_end": edges[1:],
-        "cum_count": cum_count,
-        "cum_pct": cum_count / cum_count[-1] * 100,
-    })
-
-def wait_stats(cdf):
-    e = np.r_[cdf["queue_time_bin_start"].iloc[0], cdf["queue_time_bin_end"].values].astype(float)
-    n = cdf["cum_count"].values.astype(float); p = np.r_[0.0, n / n[-1]]
-    r = {"mean": (np.diff(p) * (e[:-1] + e[1:]) / 2).sum()}
-    r.update({f"p{int(q*100)}": np.interp(q, p, e) for q in (0.5, 0.9, 0.95, 0.99)})
-    r["P(W>15)"] = 1 - np.interp(15, e, p)
-    return r
+    q = df_pax["queue_time"].to_numpy(dtype=float)
+    if np.isnan(q).any():
+        raise ValueError(f"{int(np.isnan(q).sum())} passengers never served: run the simulation with a drain_rate")
+    n_scen = int(df_pax["n_scenarios"].iloc[0])
+    p50, p95 = np.percentile(q, [50, 95])
+    return {"total": q.sum() / n_scen, "mean": q.mean(), "p50": float(p50), "p95": float(p95), "P(W>15)": float((q > 15).mean())}

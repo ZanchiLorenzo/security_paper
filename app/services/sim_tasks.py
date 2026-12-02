@@ -16,25 +16,26 @@ import time
 
 logger = logging.getLogger(__name__)
 
-
 def run_simulation_queue(simulators: dict, n_scenarios: int, timebin: int, base_seed: int,
                          n_parallel: int = 3, workers_each: int = 2, verbose: bool = True):
     """
     simulators : {key: SecuritySimulator}
-    returns    : (results {key: SimulatorResults}, errors {key: exception}); a failed simulation does not stop the queue.
+    returns    : (results {key: SimulatorResults}, errors {key: exception}, times {key: seconds}); a failed simulation does not stop the queue.
     """
-    results, errors = {}, {}
+    results, errors, times = {}, {}, {}
     t0, total = time.time(), len(simulators)
 
     def one(key):
-        return simulators[key].run(n_scenarios=n_scenarios, n_workers=workers_each, timebin=timebin, base_seed=base_seed)
+        t = time.time()
+        res = simulators[key].run(n_scenarios=n_scenarios, n_workers=workers_each, timebin=timebin, base_seed=base_seed)
+        return res, time.time() - t
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_parallel) as pool:
         futures = {pool.submit(one, key): key for key in simulators}
         for i, fut in enumerate(concurrent.futures.as_completed(futures), 1):
             key = futures[fut]
             try:
-                results[key] = fut.result()
+                results[key], times[key] = fut.result()
             except Exception as e:                                   # keep going, report at the end
                 errors[key] = e
                 logger.error(f"[simulation_queue] {key} failed: {e!r}")
@@ -43,4 +44,5 @@ def run_simulation_queue(simulators: dict, n_scenarios: int, timebin: int, base_
     if verbose:
         print()
     results = {key: results[key] for key in simulators if key in results}          # order of the queue
-    return results, errors
+    times = {key: times[key] for key in results}
+    return results, errors, times
