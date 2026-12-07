@@ -1,40 +1,9 @@
 import pandas as pd
 import numpy as np
 import datetime as dt
-from typing import Tuple
-from app.services.entities import Flight, Passenger, Interval
 from app.services.utils import get_processing_rate_by_label
 import dataclasses
 from collections import defaultdict
-
-@dataclasses.dataclass
-class SimulationKPIs:
-    qtime_p5: float
-    qtime_p25: float
-    qtime_p50: float
-    qtime_p75: float
-    qtime_p95: float
-    qtime_mean: float
-    n_arrived: int
-    n_served: int
-    n_unserved: int
-    penalized_system_pct: float
-    qtime_above_15_pct: float
-    qtime_above_30_pct: float
-    qtime_above_60_pct: float
-    queue_length_p5: float
-    queue_length_p25: float
-    queue_length_p50: float
-    queue_length_p75: float
-    queue_length_p95: float
-    avg_utilization_pct: float
-    full_utilization_pct: float
-    scenario_id: int = 0
-    seed: int = 0
-    id: object = None
-
-    def to_dict(self) -> dict:
-        return dataclasses.asdict(self)
 
 def _empty_flow_df() -> pd.DataFrame:
     return pd.DataFrame(
@@ -200,7 +169,6 @@ def get_df_timeline(result, timebin, server_registry: dict) -> pd.DataFrame:
 
     candidate_end_minutes.extend(x["sim_minute"] for x in result.queue_var)
     candidate_end_minutes.extend(x["sim_minute"] for x in result.server_var)
-    candidate_end_minutes.extend(x["sim_minute"] for x in result.complete_pax_var)
 
     candidate_end_minutes.extend(
         p.arrival_min
@@ -308,196 +276,6 @@ def get_df_timeline(result, timebin, server_registry: dict) -> pd.DataFrame:
         ]
     ]
 
-def compute_full_utilization_pct(
-    result,
-    observation_end_min: float,
-    ) -> float:
-
-    events = sorted(
-        result.state_events,
-        key=lambda x: x["sim_minute"],
-    )
-
-    if not events:
-        return 0.0
-
-    total_time = 0.0
-    full_time = 0.0
-
-    extended_events = events + [{
-        "sim_minute": observation_end_min,
-        "capacity": events[-1]["capacity"],
-        "occupied_servers": (
-            events[-1]["occupied_servers"]
-        ),
-    }]
-
-    for current, nxt in zip(
-        extended_events,
-        extended_events[1:],
-    ):
-        duration = (
-            nxt["sim_minute"]
-            - current["sim_minute"]
-        )
-
-        if duration <= 0:
-            continue
-
-        capacity = current["capacity"]
-        occupied = current["occupied_servers"]
-
-        if capacity > 0:
-            total_time += duration
-
-            if occupied >= capacity:
-                full_time += duration
-
-    return (
-        100 * full_time / total_time
-        if total_time > 0
-        else 0.0
-    )
-
-def _empty_kpis() -> SimulationKPIs:
-    return SimulationKPIs(
-        qtime_p5=0.0,
-        qtime_p25=0.0,
-        qtime_p50=0.0,
-        qtime_p75=0.0,
-        qtime_p95=0.0,
-        qtime_mean=0.0,
-        n_arrived=0,
-        n_served=0,
-        n_unserved=0,
-        penalized_system_pct=0.0,
-        qtime_above_15_pct=0.0,
-        qtime_above_30_pct=0.0,
-        qtime_above_60_pct=0.0,
-        queue_length_p5=0.0,
-        queue_length_p25=0.0,
-        queue_length_p50=0.0,
-        queue_length_p75=0.0,
-        queue_length_p95=0.0,
-        avg_utilization_pct=0.0,
-        full_utilization_pct=0.0,
-    )
-
-def get_kpis(result, df_timeline: pd.DataFrame) -> SimulationKPIs:
-    pax_data = result.pax_data
-
-    if not pax_data:
-        return _empty_kpis()
-
-    processed_pax = [
-        p
-        for p in pax_data
-        if p.start_min is not None
-        and p.end_min is not None
-    ]
-
-    unserved_pax = [
-        p
-        for p in pax_data
-        if p.start_min is None
-        or p.end_min is None
-    ]
-
-    n_arrived = len(pax_data)
-    n_served = len(processed_pax)
-    n_unserved = len(unserved_pax)
-
-    # pax waiting more than the threshold (minutes); a pax that never entered service has an unbounded wait, so it counts as waiting too long
-    waits = np.array([p.start_min - p.arrival_min for p in pax_data if p.start_min is not None], dtype=float)
-    n_never_started = n_arrived - waits.size
-    qtime_above_15_pct = 100 * (int(np.sum(waits > 15)) + n_never_started) / n_arrived
-    qtime_above_30_pct = 100 * (int(np.sum(waits > 30)) + n_never_started) / n_arrived
-    qtime_above_60_pct = 100 * (int(np.sum(waits > 60)) + n_never_started) / n_arrived
-
-
-    if not processed_pax:
-        kpis = _empty_kpis()
-
-        return dataclasses.replace(
-            kpis,
-            n_arrived=n_arrived,
-            n_served=0,
-            n_unserved=n_unserved,
-            penalized_system_pct=100.0 if n_arrived > 0 else 0.0,
-        )
-
-    arrivals = np.array([p.arrival_min for p in processed_pax], dtype=float)
-    starts = np.array([p.start_min for p in processed_pax], dtype=float)
-    ends = np.array([p.end_min for p in processed_pax], dtype=float)
-
-    queue_times = starts - arrivals
-    qtime_p5, qtime_p25, qtime_p50, qtime_p75, qtime_p95 = np.percentile(
-        queue_times,
-        [5, 25, 50, 75, 95],
-    )
-    queue_lengths = df_timeline["queue_length"].to_numpy(dtype=float)
-
-    (
-        queue_length_p5,
-        queue_length_p25,
-        queue_length_p50,
-        queue_length_p75,
-        queue_length_p95,
-    ) = np.percentile(queue_lengths, [5, 25, 50, 75, 95])
-
-    df_util = df_timeline[df_timeline["capacity"] > 0]
-
-    if df_util.empty:
-        avg_utilization_pct = 0.0
-        full_utilization_pct = 0.0
-    else:
-        avg_utilization_pct = df_util["utilization_avg_pct"].mean()
-        observation_end_min = max(
-            (
-                interval.end - result.start_dt
-            ).total_seconds() / 60
-            for interval in result.intervals
-        )
-        full_utilization_pct = compute_full_utilization_pct(result, observation_end_min)
-
-    last_interval_end_min = max(
-        _interval_to_min(iv, result.start_dt)[1]
-        for iv in result.intervals
-    )
-
-    n_penalized_served = int(np.sum(ends > last_interval_end_min))
-
-    n_penalized = (n_unserved + n_penalized_served)
-
-    penalized_system_pct = (
-        100 * n_penalized / n_arrived
-        if n_arrived > 0
-        else 0.0
-    )
-
-    return SimulationKPIs(
-        qtime_p5=qtime_p5,
-        qtime_p25=qtime_p25,
-        qtime_p50=qtime_p50,
-        qtime_p75=qtime_p75,
-        qtime_p95=qtime_p95,
-        qtime_mean=queue_times.mean(),
-        n_arrived=n_arrived,
-        n_served=n_served,
-        n_unserved=n_unserved,
-        penalized_system_pct=penalized_system_pct,
-        qtime_above_15_pct=qtime_above_15_pct,
-        qtime_above_30_pct=qtime_above_30_pct,
-        qtime_above_60_pct=qtime_above_60_pct,
-        queue_length_p5=queue_length_p5,
-        queue_length_p25=queue_length_p25,
-        queue_length_p50=queue_length_p50,
-        queue_length_p75=queue_length_p75,
-        queue_length_p95=queue_length_p95,
-        avg_utilization_pct=avg_utilization_pct,
-        full_utilization_pct=full_utilization_pct,
-    )
-
 def get_df_pax(pax_data: list, simulation_start_dt: dt.datetime) -> pd.DataFrame:
 
     if not pax_data:
@@ -583,18 +361,45 @@ def build_empty_simulation_result(seed, intervals, timebin) -> dict:
         "df_queue_cdf": pd.DataFrame(),
     }
 
-def wait_metrics(df_pax: pd.DataFrame) -> dict:
+def wait_metrics(df_pax: pd.DataFrame, intervals: list = None) -> dict:
     """
+    Compute waiting time metrics for the passengers of the simulation.
     Same metrics as fluid_approx.fluid_stats, from the passengers of the simulation (df_pax of SimulatorResults):
         total      sum of the queue times, averaged over the scenarios [pax * min]
         mean       total queue time of all the scenarios / passengers of all the scenarios [min]
         p50, p95   median and 95th percentile of the queue time of all the passengers of all the scenarios together [min]
-        P(W>15)    share of those passengers that wait more than 15 min (0-1)
     queue_time = service start - arrival. Every passenger must be served (use a drain_rate), otherwise the wait is not defined.
+    With `intervals` (the schedule that was simulated) also the idle time of the servers:
+        idle_total  open lane-minutes in which the lane is not serving, averaged over the scenarios [lane * min]
     """
     q = df_pax["queue_time"].to_numpy(dtype=float)
     if np.isnan(q).any():
         raise ValueError(f"{int(np.isnan(q).sum())} passengers never served: run the simulation with a drain_rate")
     n_scen = int(df_pax["n_scenarios"].iloc[0])
     p50, p95 = np.percentile(q, [50, 95])
-    return {"total": q.sum() / n_scen, "mean": q.mean(), "p50": float(p50), "p95": float(p95), "P(W>15)": float((q > 15).mean())}
+    out = {"total": q.sum() / n_scen, "mean": q.mean(), "p50": float(p50), "p95": float(p95)}
+    if intervals is not None:
+        out.update(_idle_metrics(df_pax, intervals, n_scen))
+    return out
+
+def _idle_metrics(df_pax: pd.DataFrame, intervals: list, n_scen: int) -> dict:
+    """Idle time of the servers: open lane-minutes minus the minutes in which they serve (see wait_metrics)."""
+    t0 = pd.Timestamp(df_pax["simulation_start_dt"].iloc[0])
+    minutes = lambda x: (pd.Timestamp(x) - t0).total_seconds() / 60
+    open_of = defaultdict(list)                                    # lane label -> [(start, end)] in minutes from the start
+    for iv in intervals:
+        for label in iv.server_labels:
+            open_of[str(label)].append((minutes(iv.start), minutes(iv.end)))
+    open_minutes = sum(e - s for ivs in open_of.values() for s, e in ivs)
+
+    served = df_pax[df_pax["end_dt"].notna()]
+    start = ((served["start_dt"] - t0).dt.total_seconds() / 60).to_numpy(float)
+    end = ((served["end_dt"] - t0).dt.total_seconds() / 60).to_numpy(float)
+    lane = served["server_id"].astype(str).to_numpy()
+    busy = 0.0                                                     # over all the scenarios, inside the opening hours
+    for label, ivs in open_of.items():
+        on = lane == label
+        for s, e in ivs:
+            busy += float(np.clip(np.minimum(end[on], e) - np.maximum(start[on], s), 0.0, None).sum())
+
+    return {"idle_total": open_minutes - busy / n_scen}

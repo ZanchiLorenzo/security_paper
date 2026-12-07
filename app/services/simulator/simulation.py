@@ -1,9 +1,9 @@
 import datetime as dt
 import simpy
-from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from bisect import bisect_right
 import numpy as np
+from scipy import stats
 
 DRAIN_LABEL = "drain"
 
@@ -11,9 +11,6 @@ class SimulationState:
     def __init__(self, start_dt):
         self.start_dt = start_dt
 
-        self.target_capacity = 0
-        self.active_capacity = 0
-        self.target_server_labels: set[str] = set()
         self.active_server_labels: set[str] = set()
 
         self.queue_length = 0
@@ -22,55 +19,14 @@ class SimulationState:
         self.pax_data = []
         self.queue_var = []
         self.server_var = []
-        self.complete_pax_var = []
-        self.capacity = 0
-        self.state_events = []
 
     def record_queue(self, sim_minute, variation):
         self.queue_length += variation
-        self.queue_var.append({
-            "sim_minute": sim_minute,
-            "queue_length": self.queue_length,
-            "variation": variation
-        })
-        self.record_state(sim_minute)
+        self.queue_var.append({"sim_minute": sim_minute, "queue_length": self.queue_length})
 
     def record_server(self, sim_minute, variation):
         self.occupied_servers += variation
-        self.server_var.append({
-            "sim_minute": sim_minute,
-            "occupied_servers": self.occupied_servers,
-            "variation": variation
-        })
-        self.record_state(sim_minute)
-
-    def record_completed(self, pax_id, sim_minute):
-        self.complete_pax_var.append({
-            "pax_id": pax_id,
-            "sim_minute": sim_minute
-        })
-        
-    def record_capacity(self, sim_minute, capacity):
-        self.capacity = capacity
-        self.record_state(sim_minute)
-
-    def record_state(self, sim_minute):
-        """Record the current state of the system at a given simulation minute.
-        if nothing changes in queue length, server occupancy, or capacity, no new state event is recorded to save memory.
-        """
-        if self.state_events:
-            last = self.state_events[-1]
-            if (last["queue_length"] == self.queue_length and
-                last["occupied_servers"] == self.occupied_servers and
-                last["capacity"] == self.capacity):
-                return
-
-        self.state_events.append({
-            "sim_minute": sim_minute,
-            "queue_length": self.queue_length,
-            "occupied_servers": self.occupied_servers,
-            "capacity": self.capacity,
-        })
+        self.server_var.append({"sim_minute": sim_minute, "occupied_servers": self.occupied_servers})        
 
 @dataclass
 class SimulationResult:
@@ -79,8 +35,6 @@ class SimulationResult:
     pax_data: list
     queue_var: list
     server_var: list
-    complete_pax_var: list
-    state_events: list
 
 class QueueSimulationSinglequeue:
     """
@@ -137,7 +91,10 @@ class QueueSimulationSinglequeue:
             raise ValueError("drain_rate must be positive (pax per hour) or None.")
         self.drain_rate = drain_rate
         self._capacity_schedule = self._build_capacity_schedule()
-    
+
+        # One uniform per passenger, fixed by the seed (not by the order of the events): see _build_service_times.
+        self._u = np.clip(self.rng.random(len(self.all_pax)), 1e-12, 1 - 1e-12)
+        self._service_times = self._build_service_times()
     
     def run(self):
         state = SimulationState(start_dt=self.start_dt)
@@ -153,13 +110,14 @@ class QueueSimulationSinglequeue:
             )
         )
 
-        for passenger in self.all_pax:
+        for pax_index, passenger in enumerate(self.all_pax):
             env.process(
                 self.pax_process(
                     env=env,
                     pax=passenger,
                     state=state,
                     servers=available_servers,
+                    pax_index=pax_index,
                 )
             )
 
@@ -172,8 +130,6 @@ class QueueSimulationSinglequeue:
             pax_data=state.pax_data,
             queue_var=state.queue_var,
             server_var=state.server_var,
-            complete_pax_var=state.complete_pax_var,
-            state_events=state.state_events,
         )
     
     def _build_capacity_schedule(self) -> list[tuple[dt.datetime, frozenset[str]]]:
@@ -241,9 +197,6 @@ class QueueSimulationSinglequeue:
         """
         target_labels = set(target_labels)
 
-        state.target_server_labels = target_labels
-        state.target_capacity = len(target_labels - {DRAIN_LABEL})
-
         # First remove servers no longer scheduled, when currently idle.
         servers_to_remove = (
             state.active_server_labels - target_labels
@@ -269,17 +222,7 @@ class QueueSimulationSinglequeue:
             yield servers.put(server_label)
             state.active_server_labels.add(server_label)
 
-        state.active_capacity = len(
-            state.active_server_labels
-        )
-
-        # Capacity records the planned/target capacity, not draining servers.
-        state.record_capacity(
-            sim_minute=env.now,
-            capacity=state.target_capacity,
-        )
-
-    def pax_process(self, env, pax, state, servers):
+    def pax_process(self, env, pax, state, servers, pax_index):
         """
         Process a single passenger through the queue and service.
         """
@@ -289,7 +232,7 @@ class QueueSimulationSinglequeue:
  
         state.record_queue(sim_minute=env.now, variation=1)
  
-        # Passenger arriving at or after final closure (with drain_queue the servers are still there).
+        # Passenger arriving at or after final closure (with a drain rate the drain server is there).
         if self.drain_rate is None and env.now >= self.last_interval_end_min:
             state.pax_data.append(pax)
             return
@@ -306,7 +249,7 @@ class QueueSimulationSinglequeue:
             state.pax_data.append(pax)
             return
  
-        processing_time = self._sample_processing_time(server_label=server_label)
+        processing_time = self._service_time(server_label=server_label, pax_index=pax_index)
  
         state.record_queue( sim_minute=env.now, variation=-1)
         state.record_server(sim_minute=env.now, variation=1,)
@@ -318,7 +261,6 @@ class QueueSimulationSinglequeue:
         service_end = env.now
  
         state.record_server(sim_minute=service_end, variation=-1)
-        state.record_completed(pax_id=pax.id, sim_minute=service_end,)
  
         completed_pax = replace(
             pax,
@@ -333,13 +275,12 @@ class QueueSimulationSinglequeue:
         # The server may have been closed or changed during the service.
         if self._server_is_scheduled(server_label=server_label, sim_minute=service_end):
             state.active_server_labels.add(server_label)
-            state.active_capacity = len(state.active_server_labels)
  
             yield servers.put(server_label)
  
         else:
             self._retire_server(server_label=server_label, state=state)
- 
+
     def _acquire_server(self, env, servers, state):
         """
         Wait for an available server until final closure.
@@ -431,49 +372,40 @@ class QueueSimulationSinglequeue:
             str(server_label)
         )
 
-        state.active_capacity = len(
-            state.active_server_labels
-        )
+    def _build_service_times(self) -> dict:
+        """
+        Service time of every passenger on every server that appears in the intervals: {label: array over all_pax}.
 
-    def _sample_processing_time(self, server_label: str,) -> float:
+        Passenger i (position in all_pax, sorted by arrival) has one uniform u_i, fixed by the seed. On a server whose service
+        time has distribution F (plus shift) the passenger takes the quantile F^-1(u_i) + shift, with F conditioned to give a
+        positive time. So the service time depends on the seed, the passenger and the server, and not on the order of the
+        events: two schedules simulated with the same seed see the same arrivals and the same service times (common random
+        numbers), and their difference is not blurred by the sampling noise of the service times.
+        """
+        used = {label for labels in self._interval_label_sets for label in labels}
+        out = {}
+        for label in sorted(used):
+            params = self.server_registry_by_label.get(label)
+            if params is None:
+                raise ValueError(f"Server {label} not found in registry.")
+            distribution = str(params["dist"]).lower()
+            shift = float(params.get("shift", 0.0))
+            if distribution == "gamma":
+                law = stats.gamma(a=float(params["shape"]), scale=float(params["scale"]))
+            elif distribution == "gaussian":
+                law = stats.norm(loc=float(params["mean"]), scale=float(params["sigma"]))
+            elif distribution == "exponential":
+                law = stats.expon(scale=float(params["scale"]))
+            else:
+                raise ValueError(f"Unsupported distribution for server {label}: {distribution}")
+            p_nonpositive = float(law.cdf(-shift))                         # mass of the times <= 0, excluded
+            if p_nonpositive >= 1.0 - 1e-12:
+                raise RuntimeError(f"Unable to sample a positive processing time for server {label}.")
+            times = law.ppf(p_nonpositive + (1.0 - p_nonpositive) * self._u) + shift
+            out[label] = np.maximum(times, 1e-9)
+        return out
+
+    def _service_time(self, server_label: str, pax_index: int) -> float:
         if server_label == DRAIN_LABEL:                                    # constant drain rate: deterministic service
             return 60.0 / self.drain_rate
-
-        params = self.server_registry_by_label.get(str(server_label))
-
-        if params is None:
-            raise ValueError(f"Server {server_label} not found in registry.")
-
-        distribution = str(params["dist"]).lower()
-        shift = float(params.get("shift", 0.0))
-
-        for _ in range(1_000):
-            if distribution == "gamma":
-                sampled = self.rng.gamma(
-                    shape=float(params["shape"]),
-                    scale=float(params["scale"]),
-                )
-
-            elif distribution == "gaussian":
-                sampled = self.rng.normal(
-                    loc=float(params["mean"]),
-                    scale=float(params["sigma"]),
-                )
-
-            elif distribution == "exponential":
-                sampled = self.rng.exponential(
-                    scale=float(params["scale"]),
-                )
-
-            else:
-                raise ValueError(
-                    "Unsupported distribution for server "
-                    f"{server_label}: {distribution}"
-                )
-
-            processing_time = float(sampled + shift)
-
-            if processing_time > 0:
-                return processing_time
-
-        raise RuntimeError(f"Unable to sample a positive processing time for server {server_label}.")
+        return float(self._service_times[str(server_label)][pax_index])

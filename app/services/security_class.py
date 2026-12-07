@@ -70,24 +70,53 @@ def slotwise_coverage(demand, processing) -> float:
 # -- Planner --
 @dataclasses.dataclass(frozen=True, eq=False)
 class PlannerResults:
-    """Everything that varies by day is a dict {day: ...}, days as in the index of the arrivals."""
-    # parameters of the run
+    """Result of SecurityPlanner.run. Everything that varies by day is a dict {day: ...}, days as in the index of the arrivals."""
     lengths: tuple                              # allowed shift lengths, hours
-    lengths_cells: tuple                        # same, in bins
-    theta: float                                # minimum utilization to open a window
-    length_per_day: Optional[dict]              # {hours: max shifts of that length on each day}
-    length_total: Optional[dict]                # {hours: max shifts of that length over all the days}
     bin_minutes: float
-    # outputs
-    demand_grid: dict                           # day -> (n_counters, T) demand in [0, 1]
-    demand_grid_eff: dict                       # day -> same shape: what each row sees after inheriting the uncovered demand of the lower rows (effective_grid); equal to demand_grid if inherit=False
     server_labels: tuple                        # ordered by priority (first opened first)
+    fixed_label: Optional[str]                  # label of the fixed first server (first_server=...), None if there is none
     server_schedule: dict                       # day -> {label: [(start, end), ...]}
     df_curves: dict                             # day -> DataFrame per bin: time, demand, processing, servers
-    coverage: float                             # demand / processing, over all the days
-    coverage_by_day: dict                       # day -> demand / processing
-    windows_by_length: dict                     # {hours: windows opened over all the days} (the fixed first server is not counted)
-    first_server_window: Optional[tuple] = None # (start_slot, length_slots) of the fixed first server, None if first_server=False
+    demand_grid: dict                           # day -> (n_counters, T) demand in [0, 1]
+    demand_grid_eff: dict                       # day -> same shape: demand each row sees after inheriting the uncovered demand of the lower rows
+
+    @property
+    def coverage_by_day(self) -> dict:
+        """day -> sum min(demand, processing) / sum demand."""
+        return {day: slotwise_coverage(c["demand"], c["processing"]) for day, c in self.df_curves.items()}
+
+    @property
+    def coverage(self) -> float:
+        """The same over all the days."""
+        all_curves = pd.concat(self.df_curves.values())
+        return slotwise_coverage(all_curves["demand"], all_curves["processing"])
+
+    @property
+    def windows_by_day(self) -> dict:
+        """day -> {hours: windows opened that day}, read from the schedule (the fixed first server is not counted)."""
+        lengths = np.array(self.lengths, dtype=float)
+        out = {}
+        for day, schedule in self.server_schedule.items():
+            counts = {h: 0 for h in self.lengths}
+            for label, intervals in schedule.items():
+                if label == self.fixed_label:
+                    continue
+                for start, end in intervals:
+                    hours = (end - start).total_seconds() / 3600.0
+                    counts[self.lengths[int(np.argmin(np.abs(lengths - hours)))]] += 1
+            out[day] = counts
+        return out
+
+    @property
+    def windows_by_length(self) -> dict:
+        """{hours: windows opened over all the days}."""
+        by_day = self.windows_by_day
+        return {h: sum(d[h] for d in by_day.values()) for h in self.lengths}
+
+    @property
+    def windows_total(self) -> int:
+        """Windows opened over all the days and lengths = the week budget used."""
+        return sum(self.windows_by_length.values())
 
 class SecurityPlanner:
     """
@@ -210,29 +239,17 @@ class SecurityPlanner:
             demand_grid_eff[day] = effective_grid(self.demand_grid[day], [s.coverage for s in sols[day]]) if inherit else self.demand_grid[day]
             schedule[day], df_curves[day] = self._schedule_and_curves(day, sols[day], labels)
 
-        # coverage of the schedules (demand / processing)
-        coverage_by_day = {day: slotwise_coverage(c["demand"], c["processing"]) for day, c in df_curves.items()}
-        all_curves = pd.concat(df_curves.values())
-        windows_by_length = {h: int(sum((s.lengths == cells_of[h]).sum() for day in self.days for s in sols[day][n_fixed:]))
-                             for h in lengths_h}
-
         self.results = PlannerResults(
             lengths=tuple(lengths_h),
-            lengths_cells=tuple(lengths_cells),
-            theta=float(theta),
-            length_per_day=length_per_day,
-            length_total=length_total,
             bin_minutes=self.bin_minutes,
-            demand_grid=self.demand_grid,
-            demand_grid_eff=demand_grid_eff,
             server_labels=tuple(labels),
+            fixed_label=labels[0] if first_server else None,
             server_schedule=schedule,
             df_curves=df_curves,
-            coverage=slotwise_coverage(all_curves["demand"], all_curves["processing"]),
-            coverage_by_day=coverage_by_day,
-            windows_by_length=windows_by_length,
-            first_server_window=first_window,
+            demand_grid=self.demand_grid,
+            demand_grid_eff=demand_grid_eff,
         )
+        
         return self.results
 
     @staticmethod
@@ -300,9 +317,7 @@ class SecurityPlanner:
 @dataclasses.dataclass
 class SimulatorResults:
     df_timeline: pd.DataFrame
-    # df_kpis: pd.DataFrame
     kpis_dict: dict
-    df_pax: pd.DataFrame
 
 @dataclasses.dataclass(frozen=True)
 class SimulationTask:
@@ -411,12 +426,10 @@ class SecuritySimulator:
         # run the simulations for all scenarios
         self._run_simulations()
 
-        kpis_dict = metrics.wait_metrics(self.df_pax) if not self.df_pax.empty else {}
+        kpis_dict = metrics.wait_metrics(self.df_pax, self.intervals) if not self.df_pax.empty else {}
 
         return SimulatorResults(
             df_timeline=self.df_timeline,
-            # df_kpis=self.df_kpis,
-            df_pax=self.df_pax,
             kpis_dict=kpis_dict
         )
     
@@ -426,7 +439,6 @@ class SecuritySimulator:
             empty = self.add_run_metadata(pd.DataFrame())
 
             self.df_timeline = empty.copy()
-            # self.df_kpis = empty.copy()
             self.df_pax = empty.copy()
             return
 
@@ -446,15 +458,6 @@ class SecuritySimulator:
             .sort_values("time_bin")
             .reset_index(drop=True)
         )
-
-        # Aggregate and format KPIs
-        # df_kpis_scen = pd.DataFrame([r["kpis"].to_dict() for r in all_results])
-        # self.df_kpis = (
-        #     self.add_run_metadata(
-        #         self._aggregate_kpis(df_kpis_scen)
-        #     )
-        #     .reset_index(drop=True)
-        # )
 
         # Aggregate and format passenger data
         pax_list = [r["df_pax"] for r in all_results if not r["df_pax"].empty]
@@ -560,26 +563,6 @@ class SecuritySimulator:
             .reset_index(drop=True)
         )
 
-    def _aggregate_kpis(self, df_kpis_scenarios: pd.DataFrame) -> pd.DataFrame:
-
-        numeric_cols = [
-            column
-            for column in df_kpis_scenarios.select_dtypes(
-                include="number"
-            ).columns
-            if column not in {
-                "scenario_id",
-                "seed",
-            }
-        ]
-
-        return (
-            df_kpis_scenarios[numeric_cols]
-            .mean()
-            .to_frame()
-            .T
-        )
-
 def single_scenario_worker(task: SimulationTask) -> dict:
 
     arrivals = task.arrival_scenario.passengers
@@ -625,8 +608,6 @@ def single_scenario_worker(task: SimulationTask) -> dict:
     df_timeline = metrics.get_df_timeline(result, timebin=timebin, server_registry=server_registry)
     df_timeline["scenario_id"] = task.scenario_id
 
-    kpis = metrics.get_kpis(result, df_timeline=df_timeline)
-
     df_pax = metrics.get_df_pax(result.pax_data, simulation_start_dt=simulation_start_dt)
     df_pax["simulation_start_dt"] = simulation_start_dt
     df_pax["scenario_id"] = task.scenario_id
@@ -636,7 +617,6 @@ def single_scenario_worker(task: SimulationTask) -> dict:
 
     return {
         'df_timeline': df_timeline,
-        'kpis': kpis,
         'df_pax': df_pax,
     }
 
