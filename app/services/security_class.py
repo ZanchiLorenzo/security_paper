@@ -2,16 +2,19 @@ import dataclasses
 import datetime as dt
 import logging
 import math
+import time
 from typing import Optional, Sequence, Union
 import pandas as pd
 import numpy as np
 import concurrent.futures
 
-from app.services.utils import sort_labels_by_priority, get_processing_rate_by_label, mean_processing_rate, validate_intervals
+from app.services.utils import (sort_labels_by_priority, get_processing_rate_by_label, mean_processing_rate,
+                                validate_intervals, _fixed_lane)
 from app.services.coverage_dp import (
     MultiAllocation, solve_coverage_batch_multi, allocate_milp, solve_allocated_multi, 
-    effective_grid, fixed_window_solution
+    effective_grid
 )
+from app.services.results import ScheduleResult, build_result, slots_between, service_slots
 
 from app.services.entities import  Interval, Flight, Passenger
 from app.services.simulator.simulation import QueueSimulationSinglequeue
@@ -67,57 +70,6 @@ def slotwise_coverage(demand, processing) -> float:
     total = float(d.sum())
     return float(np.minimum(d, p).sum() / total) if total > 0 else float("nan")
 
-# -- Planner --
-@dataclasses.dataclass(frozen=True, eq=False)
-class PlannerResults:
-    """Result of SecurityPlanner.run. Everything that varies by day is a dict {day: ...}, days as in the index of the arrivals."""
-    lengths: tuple                              # allowed shift lengths, hours
-    bin_minutes: float
-    server_labels: tuple                        # ordered by priority (first opened first)
-    fixed_label: Optional[str]                  # label of the fixed first server (first_server=...), None if there is none
-    server_schedule: dict                       # day -> {label: [(start, end), ...]}
-    df_curves: dict                             # day -> DataFrame per bin: time, demand, processing, servers
-    demand_grid: dict                           # day -> (n_counters, T) demand in [0, 1]
-    demand_grid_eff: dict                       # day -> same shape: demand each row sees after inheriting the uncovered demand of the lower rows
-
-    @property
-    def coverage_by_day(self) -> dict:
-        """day -> sum min(demand, processing) / sum demand."""
-        return {day: slotwise_coverage(c["demand"], c["processing"]) for day, c in self.df_curves.items()}
-
-    @property
-    def coverage(self) -> float:
-        """The same over all the days."""
-        all_curves = pd.concat(self.df_curves.values())
-        return slotwise_coverage(all_curves["demand"], all_curves["processing"])
-
-    @property
-    def windows_by_day(self) -> dict:
-        """day -> {hours: windows opened that day}, read from the schedule (the fixed first server is not counted)."""
-        lengths = np.array(self.lengths, dtype=float)
-        out = {}
-        for day, schedule in self.server_schedule.items():
-            counts = {h: 0 for h in self.lengths}
-            for label, intervals in schedule.items():
-                if label == self.fixed_label:
-                    continue
-                for start, end in intervals:
-                    hours = (end - start).total_seconds() / 3600.0
-                    counts[self.lengths[int(np.argmin(np.abs(lengths - hours)))]] += 1
-            out[day] = counts
-        return out
-
-    @property
-    def windows_by_length(self) -> dict:
-        """{hours: windows opened over all the days}."""
-        by_day = self.windows_by_day
-        return {h: sum(d[h] for d in by_day.values()) for h in self.lengths}
-
-    @property
-    def windows_total(self) -> int:
-        """Windows opened over all the days and lengths = the week budget used."""
-        return sum(self.windows_by_length.values())
-
 class SecurityPlanner:
     """
     arrivals        : DataFrame days x slots (arrivals_by_day): expected pax per slot, index = days, columns = slot start as time
@@ -144,49 +96,53 @@ class SecurityPlanner:
         self.bin_duration = self._regular_step(self.tod)
         self.bin_minutes = self.bin_duration.total_seconds() / 60.0
 
-        # format the server registry
-        self.server_labels = sort_labels_by_priority(server_registry)
-        self.rate_by_label, _ = get_processing_rate_by_label(server_registry, self.bin_minutes)
-
-        # demand grids {day: (R, T)}: layers of unit capacity, each layer is a row in the DP. The same R for all the days
-        # (days that need fewer rows get empty ones), at most one row per server
-        mean_rate = mean_processing_rate(server_registry)
-        rows_needed = int(np.ceil(self.arrivals.to_numpy().max() / (mean_rate * self.bin_minutes / 60.0) - 1e-9))
-        if rows_needed == 0:
-            raise ValueError("no arrivals: the demand grid would be empty")
-        n_rows = min(rows_needed, len(self.server_labels))
-        if n_rows < rows_needed:
-            logger.warning(f"[SecurityPlanner] demand needs up to {rows_needed} servers but the registry has {n_rows}")
-        self.server_labels = self.server_labels[:n_rows]
-        self.demand_grid = {day: arrivals_to_demand_grid(self.arrivals.loc[day], mean_rate, self.bin_minutes, n_rows)
-                            for day in self.days}
-
-        self.results: Optional[PlannerResults] = None
+        # lanes to optimise (registry), by priority; the fixed lane is separate and enters in run()
+        self.server_labels = [str(lab) for lab in sort_labels_by_priority(server_registry)]
+        rates, _ = get_processing_rate_by_label(server_registry, self.bin_minutes)
+        rates = {str(k): float(v) for k, v in rates.items()}
+        self.registry_rates = {lab: rates[lab] for lab in self.server_labels}     # pax per slot, priority order
+        self.mean_rate = mean_processing_rate(server_registry)           # pax per hour of an average lane to optimise
+        self.rates = dict(self.registry_rates)                   # run() adds the fixed lane in front
+        self.demand_grid = {}
+        self.results: Optional[ScheduleResult] = None
 
     def run(self,
             lengths: Sequence[float],
             theta: float,
             length_per_day: Optional[dict] = None,
             length_total: Optional[dict] = None,
-            inherit: bool = False,
-            first_server: Union[bool, tuple, None] = None,
-            time_limit: Optional[float] = None
-            ) -> PlannerResults:
+            inherit: bool = True,
+            fixed_server: Optional[dict] = None,
+            time_limit: Optional[float] = None,
+            same_windows=None,
+            service_hours=None
+            ) -> ScheduleResult:
         """
         lengths        : allowed shift lengths in hours, e.g. [2, 3]
         theta          : minimum utilization to open a window, in [0, 1]
         length_per_day : {hours: max shifts of that length on each day}; None = no limit
         length_total   : {hours: max shifts of that length over all the days}; None = no limit
         inherit        : each row is solved on the demand the lower rows left uncovered (see coverage_dp.effective_grid). False: rows independent (plain layers).
-        first_server   : None/False = no fixed server; True = the first server is open for the whole day;
-                         (start, end) = open only in that window of every day (e.g. ("04:30", "24:00")).
-                         It is fixed: not part of the allocation (the budgets do not count it), but it counts as an
-                         open lane for the rows above it.
-        time_limit     : seconds for the allocation MILP
+        fixed_server   : None = no fixed lane; else the dict of solve_weekly_milp (label, processing_rate, processing_unit,
+                         start_time, end_time). Separate from the registry; not part of the allocation (the budgets do not count
+                         it): its capacity is taken out of the demand before the layers, and it is added to the schedule.
+        same_windows   : WIP
+        service_hours  : slots in which at least one lane must be open, as in solve_weekly_milp ((start, end) for every day or
+                         {day: (start, end)}, see results.service_slots); None = none. The service is given to the first lane
+                         (row 1 of every day): its windows must cover the required slots in which the fixed lane is closed, and
+                         they use the budgets like any other window.
 
         Three steps: (1) value curves of the rows, one DP per day, (2) one MILP for all the days that decides how many
         windows of each length every row of every day gets, (3) positions of the windows, one backtracking per day.
+        Row r of a day is lane server_labels[r].
+
+        Returns a ScheduleResult (results.py). info: value (covered demand - theta * open slots of the recovered schedule, in
+        lane-slots: the sum of the values of the rows of the backtracking), planned_value (value planned by the allocation
+        MILP; value >= planned_value with inherit), theta, inherit. extras: demand_grid and demand_grid_eff
+        ({day: (n_rows, T)}), allocation ({day: (n_rows, n_lengths) windows of each length per row}).
         """
+
+        t0 = time.perf_counter()
 
         # checks formats
         lengths_h = sorted({float(l) for l in lengths})
@@ -204,52 +160,61 @@ class SecurityPlanner:
         per_day_cells = self._budget_in_cells(length_per_day, cells_of, "length_per_day")
         total_cells = self._budget_in_cells(length_total, cells_of, "length_total")
 
-        labels = self.server_labels
-        n_rows, n_days = len(labels), len(self.days)
+        if same_windows:
+            raise NotImplementedError("same_windows is not available in the pipeline yet")
+
+        # fixed lane: capacity per slot, taken out of the demand
+        T = len(self.tod)
+        fixed_label, fixed_cap = None, np.zeros(T)
+        if fixed_server is not None:
+            fixed_label, mu_f, lo, hi = _fixed_lane(fixed_server, self.bin_minutes, set(self.server_labels))
+            fixed_label = str(fixed_label)
+            fixed_slots = slots_between(self.tod, lo, hi)
+            fixed_cap[fixed_slots[0]:fixed_slots[0] + fixed_slots[1]] = mu_f
+        self.rates = {**({fixed_label: mu_f} if fixed_label else {}), **self.registry_rates}   # priority order
+
+        self.demand_grid, n_rows = self._demand_grids(fixed_cap)
+        labels = self.server_labels[:n_rows]
+        n_days = len(self.days)
         theta_rows = np.full(n_rows, float(theta))
 
-        # first server fixed for the operating day: it is not allocated, the other rows are planned around it
-        first_window = self._window_slots(None if first_server is True else first_server) if first_server else None
-        n_fixed = 1 if first_server else 0
-        fixed_of = lambda day: {0: fixed_window_solution(self.demand_grid[day][0], theta_rows[0], *first_window)} if first_server else None
+        # service hours: required slots of row 1 (the first lane) of every day, where the fixed lane is closed
+        req_slots = service_slots(service_hours, self.days, self.tod)
+        required = {}
+        for day in self.days:
+            r = np.zeros((n_rows, T), dtype=bool)
+            r[0, req_slots[day]] = True
+            r[0] &= fixed_cap <= 0
+            required[day] = r
 
         logger.info(f"[SecurityPlanner] running on {n_days} day(s)")
 
-        # (1) value curves of the free rows, one DP per day
-        n_free = n_rows - n_fixed
-        if n_free > 0:
-            curves = [solve_coverage_batch_multi(self.demand_grid[day][n_fixed:], lengths_cells, theta_rows[n_fixed:])
-                      for day in self.days]
-            # (2) one MILP for all the days: windows of each length per (day, row), with the two budgets
-            alloc_free = allocate_milp(np.concatenate(curves, axis=0), lengths_cells, n_days=n_days, n_layers=n_free,
-                                       length_per_day=per_day_cells, length_total=total_cells, time_limit=time_limit)
-            k_free = alloc_free.k.reshape(n_days, n_free, len(lengths_cells))
-        else:
-            k_free = np.zeros((n_days, 0, len(lengths_cells)), dtype=int)
+        # (1) value curves of the rows, one DP per day
+        curves = [solve_coverage_batch_multi(self.demand_grid[day], lengths_cells, theta_rows, required=required[day])
+                  for day in self.days]
+        # (2) one MILP for all the days: windows of each length per (day, row), with the two budgets
+        alloc = allocate_milp(np.concatenate(curves, axis=0), lengths_cells, n_days=n_days, n_layers=n_rows,
+                              length_per_day=per_day_cells, length_total=total_cells, time_limit=time_limit)
+        k = alloc.k.reshape(n_days, n_rows, len(lengths_cells))
 
         # (3) positions of the windows, one backtracking per day, and the outputs of every day
-        sols, demand_grid_eff, schedule, df_curves = {}, {}, {}, {}
+        demand_grid_eff, windows, value = {}, [], 0.0
         for n, day in enumerate(self.days):
-            alloc_day = MultiAllocation(
-                k=np.vstack([np.zeros((n_fixed, len(lengths_cells)), dtype=int), k_free[n]]),
-                lengths=lengths_cells, value=0.0, per_row_value=np.zeros(n_rows))
-            sols[day] = solve_allocated_multi(self.demand_grid[day], theta_rows, alloc_day, inherit=inherit,
-                                              fixed=fixed_of(day))
-            # effective demand grid post-inheritance: what each row sees after the lower rows have covered their share of the demand
-            demand_grid_eff[day] = effective_grid(self.demand_grid[day], [s.coverage for s in sols[day]]) if inherit else self.demand_grid[day]
-            schedule[day], df_curves[day] = self._schedule_and_curves(day, sols[day], labels)
+            alloc_day = MultiAllocation(k=k[n], lengths=lengths_cells, value=0.0, per_row_value=np.zeros(n_rows))
+            sols = solve_allocated_multi(self.demand_grid[day], theta_rows, alloc_day, inherit=inherit, required=required[day])
+            demand_grid_eff[day] = effective_grid(self.demand_grid[day], [s.coverage for s in sols]) if inherit else self.demand_grid[day]
+            if fixed_label is not None:
+                windows.append((day, fixed_label) + fixed_slots)
+            for label, sol in zip(labels, sols):
+                windows += [(day, label, int(s), int(l)) for s, l in zip(sol.starts, sol.lengths)]
+            value += sum(sol.value for sol in sols)
 
-        self.results = PlannerResults(
-            lengths=tuple(lengths_h),
-            bin_minutes=self.bin_minutes,
-            server_labels=tuple(labels),
-            fixed_label=labels[0] if first_server else None,
-            server_schedule=schedule,
-            df_curves=df_curves,
-            demand_grid=self.demand_grid,
-            demand_grid_eff=demand_grid_eff,
-        )
-        
+        self.results = build_result(
+            "pipeline", self.arrivals, self.rates, windows, lengths_h, fixed_label=fixed_label,
+            info=dict(solve_seconds=time.perf_counter() - t0, value=float(value), planned_value=float(alloc.value),
+                      theta=float(theta), inherit=bool(inherit), service=service_hours is not None),
+            extras=dict(demand_grid=self.demand_grid, demand_grid_eff=demand_grid_eff,
+                        allocation={day: k[n] for n, day in enumerate(self.days)}))
         return self.results
 
     @staticmethod
@@ -262,47 +227,22 @@ class SecurityPlanner:
             raise ValueError(f"{name} has lengths {sorted(unknown)} not in lengths={sorted(cells_of)}")
         return {cells_of[float(h)]: int(v) for h, v in budget.items()}
 
-    def _window_slots(self, hours: Optional[tuple]) -> tuple:
-        """Operating hours (start, end) -> (start_slot, length_slots) on the day grid; default: the whole day grid."""
-        T = len(self.tod)
-        if hours is None:
-            return 0, T
-
-        def to_timedelta(x):
-            if isinstance(x, str):
-                h, m = x.split(":")[:2]
-                return pd.Timedelta(hours=int(h), minutes=int(m))               # "24:00" = midnight, end of the day
-            if isinstance(x, dt.time):
-                return pd.Timedelta(hours=x.hour, minutes=x.minute, seconds=x.second)
-            raise TypeError(f"operating hours must be 'HH:MM' strings or datetime.time, got {x!r}")
-
-        s = int(round((to_timedelta(hours[0]) - self.tod[0]) / self.bin_duration))
-        e = int(round((to_timedelta(hours[1]) - self.tod[0]) / self.bin_duration))
-        if s < 0 or e > T:
-            logger.warning(f"[SecurityPlanner] operating_hours {hours} go outside the day grid: clipped")
-        s, e = max(s, 0), min(e, T)
-        if e - s < 1:
-            raise ValueError(f"operating_hours {hours} do not overlap the day grid")
-        return s, e - s
-
-    def _schedule_and_curves(self, day, sols, labels):
-        """Schedule {label: [(start, end), ...]} and df_curves of one day from the solutions of its rows."""
-        time = day + self.tod
-        schedule = {
-            label: [(time[int(s)].to_pydatetime(), (time[int(s)] + int(l) * self.bin_duration).to_pydatetime())
-                    for s, l in zip(sol.starts, sol.lengths)]                    # starts are sorted
-            for label, sol in zip(labels, sols) if sol.n_rects
-        }
-        active = np.vstack([s.coverage for s in sols])
-        rates = np.array([self.rate_by_label[label] for label in labels])
-        df_curves = pd.DataFrame({
-            "time": time,
-            "demand": self.arrivals.loc[day].to_numpy(),
-            "processing": rates @ active,
-            "servers": pd.Series([tuple(labels[c] for c in np.flatnonzero(active[:, t])) for t in range(active.shape[1])],
-                                 dtype=object),
-        })
-        return schedule, df_curves
+    def _demand_grids(self, fixed_cap: np.ndarray):
+        """
+        Layers of the load left to the lanes to optimise: rho = (a - capacity of the fixed lane)^+ / mean rate, split in unit
+        layers (arrivals_to_demand_grid). Returns ({day: (n_rows, T)}, n_rows), n_rows <= lanes of the registry.
+        """
+        slot_cap = self.mean_rate * self.bin_minutes / 60.0
+        left = np.clip(self.arrivals.to_numpy() - fixed_cap[None, :], 0.0, None)          # (N, T) pax left to the other lanes
+        rows_needed = int(np.ceil(left.max() / slot_cap - 1e-9))
+        if rows_needed == 0:
+            raise ValueError("the fixed lane covers all the demand: there is nothing to optimise")
+        n_rows = min(rows_needed, len(self.server_labels))
+        if n_rows < rows_needed:
+            logger.warning(f"[SecurityPlanner] demand needs up to {rows_needed} lanes but the registry has {n_rows}")
+        grids = {day: arrivals_to_demand_grid(left[i], self.mean_rate, self.bin_minutes, n_rows)
+                 for i, day in enumerate(self.days)}
+        return grids, n_rows
 
     @staticmethod
     def _regular_step(index: pd.TimedeltaIndex) -> pd.Timedelta:
@@ -312,8 +252,8 @@ class SecurityPlanner:
         if not (steps == steps[0]).all():
             raise ValueError("the slots of arrivals must be regular (constant bin length).")
         return pd.Timedelta(steps[0])
-
-# -- Simulator --
+    
+# -- Simulator over one day --
 @dataclasses.dataclass
 class SimulatorResults:
     df_timeline: pd.DataFrame

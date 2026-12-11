@@ -2,11 +2,11 @@ import pandas as pd
 import numpy as np
 import datetime as dt
 from pathlib import Path
-from typing import Any, Union
+import joblib
+from typing import Any, Union, Optional
 import os
 from app.services.utils import parse_schedule_time, assign_profile
 from app.services.entities import Flight
-from app.services.predictive import predict_pax
 from app.services.arrival_flow import get_arrival_sampler, load_arrival_flow
 from app.services.samplers import expected_arrivals
 
@@ -112,34 +112,173 @@ def preprocess_schedule_FLR(dflt: pd.DataFrame, profile_specs: dict = None) -> p
 
 def get_flights(
     schedule: pd.DataFrame,
-    pax_model_path: str,
-    arrival_model: Union[str, os.PathLike, Any],
+    pax_model_path: Optional[Union[str, os.PathLike]] = None,
+    arrival_model: Union[str, os.PathLike, Any] = None,
     ) -> tuple[pd.Series, list[Flight]]:
     """
-    Expected arrivals at security for the flights in schedule (already filtered, e.g. one day).
+    Returns expected arrivals and flights list.
 
-    arrival_model: path to the arrival flow (.pt) or the flow already loaded with load_arrival_flow;
-                   pass the loaded flow when calling this in a loop, so it is loaded only once.
-    Returns (arrivals, flight_demand): pax per bin as a pd.Series on a DatetimeIndex, and the list of Flight
-    objects (with their arrival samplers) needed by the simulator. Both are empty if there are no flights.
+    pax_model_path: path to the prediction model for passngers, not used if the schedule already has the column 'pax_standard'.
+    arrival_model: path to the arrival flow (.pt) or the flow already loaded with load_arrival_flow.
     """
     empty = (pd.Series(dtype=float, index=pd.DatetimeIndex([])), [])
 
     if schedule.empty:
-        logger.warning("Schedule DataFrame is empty: no expected arrivals")
+        logger.warning("Schedule DataFrame is empty")
         return empty
+    if arrival_model is None:
+        raise ValueError("arrival_model is required")
 
     if isinstance(arrival_model, (str, os.PathLike)):
         arrival_model = load_arrival_flow(arrival_model)
 
-    schedule_pred = predict_pax(df=schedule.copy(), path=pax_model_path)
+    if 'pax_standard' in schedule.columns:
+        schedule_pred = schedule.copy()
+    else:
+        if pax_model_path is None:
+            raise ValueError("pax_model_path is required if schedule does not have 'pax_standard' column")
+        logging.info("Predicting pax")
+        schedule_pred = predict_pax(df=schedule.copy(), path=pax_model_path)
+
     flight_demand = build_flight_demand(schedule_pred, arrival_model=arrival_model)
+
     if not flight_demand:
         logger.warning("No flights left after build_flight_demand: no expected arrivals")
         return empty
 
     arrivals = expected_arrivals(flight_demand)
     return arrivals, flight_demand
+
+def predict_pax(df: pd.DataFrame, path: str) -> pd.DataFrame:
+
+    df = df.copy()
+
+    if df.empty:
+        df["pax_standard"] = pd.Series(dtype="int64")
+        return df
+
+    required_source_columns = {
+        "fdatetime",
+        "car",
+        "seats",
+        "apt",
+        "ac",
+    }
+
+    missing_columns = (required_source_columns - set(df.columns))
+
+    if missing_columns:
+        raise KeyError(f"Missing prediction columns: {sorted(missing_columns)}")
+
+    df["fdatetime"] = pd.to_datetime(df["fdatetime"], errors="coerce")
+
+    if df["fdatetime"].isna().any():
+        raise ValueError("Some values in 'fdatetime' are invalid.")
+
+    invalid_seats = (df["seats"].isna() | (df["seats"] <= 0))
+
+    if invalid_seats.any():
+        invalid_flights = df.loc[invalid_seats, "nflt"].tolist()
+        raise ValueError(f"Missing or invalid aircraft capacity for flights: {invalid_flights}")
+
+    # Load trained model + preprocessing objects
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Model file not found: {path}")
+
+    try:
+        bundle = joblib.load(path)
+    except Exception as e:
+        raise RuntimeError(f"Unable to load model bundle from {path}") from e
+
+    required_keys = {
+        "model",
+        "apt_encoder",
+        "other_encoder",
+        "features",
+        "apt_column",
+        "other_categorical_columns",
+        "numeric_columns",
+    }
+
+    missing_keys = required_keys - bundle.keys()
+
+    if missing_keys:
+        raise KeyError(f"Invalid model bundle. Missing keys: {sorted(missing_keys)}")
+
+    model = bundle["model"]
+    apt_encoder = bundle["apt_encoder"]
+    other_encoder = bundle["other_encoder"]
+    features = bundle["features"]
+    apt_column = bundle["apt_column"]
+    other_categorical_columns = bundle["other_categorical_columns"]
+    numeric_columns = bundle["numeric_columns"]
+
+    # Temporal features
+    df["month"] = df["fdatetime"].dt.month_name(locale="en_US")
+    df["week_day"] = df["fdatetime"].dt.day_name(locale="en_US")
+
+    hour_decimal = (df["fdatetime"].dt.hour + df["fdatetime"].dt.minute / 60)
+
+    df["sin_hour"] = np.sin(
+        2 * np.pi * hour_decimal / 24
+    )
+
+    df["cos_hour"] = np.cos(
+        2 * np.pi * hour_decimal / 24
+    )
+
+    # Prepare model input
+    X_pred = df[features].copy()
+
+    # Airport encoding
+    X_pred_apt = apt_encoder.transform(X_pred[apt_column])
+    apt_names = apt_encoder.get_feature_names_out(apt_column)
+
+    # Other categorical encoding
+    X_pred_other = other_encoder.transform(X_pred[other_categorical_columns])
+    other_names = other_encoder.get_feature_names_out(other_categorical_columns)
+
+    # Assemble final matrix
+    X_pred_model = pd.concat(
+        [
+            X_pred[numeric_columns].reset_index(drop=True),
+
+            pd.DataFrame(
+                X_pred_apt,
+                columns=apt_names,
+            ),
+
+            pd.DataFrame(
+                X_pred_other,
+                columns=other_names,
+            ),
+        ],
+        axis=1,
+    )
+
+    # Same column order used during training
+    X_pred_model = X_pred_model[model.feature_names_in_]
+
+    # Predict pax
+    pax_pred = model.predict(X_pred_model)
+    pax_pred = np.rint(pax_pred).astype(int)
+
+    df["pax_standard"] = pax_pred
+    df["flight_type"] = "standard"
+
+    cols_to_drop = [
+        "country",
+        "schh",
+        "schm",
+        "month",
+        "week_day",
+        "sin_hour",
+        "cos_hour",
+    ]
+
+    df = df.drop(columns=cols_to_drop, errors="ignore")
+
+    return df
 
 # registry preprocessing
 
@@ -287,6 +426,30 @@ def build_processing_params_by_server(
 
     return processing_params_by_server
 
+def add_fixed_server(server_registry: dict, fixed_server: Optional[dict], **dist_kwargs) -> dict:
+    """
+    Registry for the simulator: the (already built) registry of the lanes to optimise plus the fixed lane.
+
+    The fixed lane is kept out of the registry of the planners (MILP, pipeline, SA), but its schedule contains its label, so the
+    simulator needs it. It is built with the same builder, from the same keys as fixed_server (processing_rate pax every
+    processing_unit minutes), with the highest priority (0).
+    fixed_server : dict of solve_weekly_milp or None (the registry is returned as it is)
+    dist_kwargs  : the arguments given to build_processing_params_by_server for the registry (default_dist, default_shape,
+                   default_shift), so that the fixed lane has the same kind of service time
+    Use it only for the simulation: the result must not be passed to the planners, where the fixed lane would be a lane to optimise.
+    """
+    if not isinstance(fixed_server, dict) or not fixed_server:
+        return server_registry
+    label = str(fixed_server["label"])
+    if label in {str(s["label"]) for s in server_registry.values()}:
+        raise ValueError(f"fixed_server label {label!r} is already in the registry")
+    keys = list(server_registry)
+    key = max(keys) + 1 if all(isinstance(k, int) for k in keys) else label
+    entry = {"label": label, "processing_rate": fixed_server["processing_rate"],
+             "processing_unit": fixed_server["processing_unit"], "priority": 0}
+    built = build_processing_params_by_server({key: entry}, **dist_kwargs)[key]
+    return {key: built, **server_registry}
+
 # flight demand preprocessing
 
 def _falls_back_to_unk(arrival_model: dict, car, month, time_band, apt) -> bool:
@@ -299,6 +462,7 @@ def build_flight_demand(schedule: pd.DataFrame, arrival_model: dict) -> list[Fli
     df = schedule.copy()
     df["fdatetime"] = pd.to_datetime(df["fdatetime"], errors="coerce")
 
+    # construct regressors for arrival model
     df["month"] = df["fdatetime"].dt.month_name(locale="en_US")
     df["time_band"] = pd.cut(
         df["fdatetime"].dt.hour,
@@ -352,7 +516,7 @@ def build_flight_demand(schedule: pd.DataFrame, arrival_model: dict) -> list[Fli
         )
 
     if out and unk_count / len(out) > 0.10:
-        logger.warning(f"More than 10% of flights ({unk_count}/{len(out)}) fall back to the unknown arrival sampler. Check the arrival model coverage.")
+        logger.warning(f"More than 10% of flights ({unk_count}/{len(out)}) fall back to the unknown arrival sampler.")
 
     return out
 

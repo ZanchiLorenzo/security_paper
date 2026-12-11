@@ -12,7 +12,6 @@ from matplotlib.collections import LineCollection
 from matplotlib.patches import Patch
 from matplotlib.lines import Line2D
 from app.services.coverage_dp import effective_grid
-from app.services.fluid_approx import capacity_per_slot
 import json
 
 GREY, ORANGE, RED, WHITE = "#9e9e9e", "#00b70f", "#ff0000", "#ffffff"
@@ -27,7 +26,7 @@ def plot_day(server_schedule,
              demand_grid=None, 
              labels=None, 
              demand_grid_eff=None, 
-             sim_timeline=None, sim_metrics=None,
+             sim_timeline=None, sim_metrics=None, metrics=None,
              title_prefix="", queue_max=None):
     
     col = dict(covered=GREY, idle=RED, uncovered=ORANGE)
@@ -126,15 +125,18 @@ def plot_day(server_schedule,
     ax2.stairs(proc, x_edges, label="capacity (scheduled servers)", color="tab:green", linewidth=1.5)
     ax2.set_ylabel(f"passengers / {bm:g} min"); ax2.legend(fontsize=6.5, loc="upper right", handlelength=1.2, borderpad=0.4, labelspacing=0.3)
  
-    # ---- panel 3: queue (left axis) and processing rate (right axis)
+    # ---- panel 3: queue (left axis) and processing rate (right axis), rate in pax per slot of the curves (bm minutes)
     ax3b = ax3.twinx()
     handles = []
     fl_q = curves["queue_end"].to_numpy(float) if has_q else None
+    rate_fl = proc + (curves["drain"].to_numpy(float) if "drain" in curves else 0.0)     # fluid capacity, drain included
+    drain_txt = " (with drain)" if "drain" in curves else ""
     if has_sim:
         tl = sim_timeline.copy(); tl["time_bin"] = pd.to_datetime(tl["time_bin"])
         tl = tl[tl["time_bin"].dt.date == tv.iloc[0].date()].sort_values("time_bin")
         tb = mdates.date2num(tl["time_bin"])
         sim_bin = float((tl["time_bin"].iloc[1] - tl["time_bin"].iloc[0]) / pd.Timedelta(minutes=1)) if len(tl) > 1 else bm
+        k = bm / sim_bin                                                          # sim rate [pax / sim_bin] -> [pax / bm]
         pick = lambda base: f"{base}_median" if f"{base}_median" in tl else f"{base}_mean"
         stat = "median" if "queue_length_median" in tl else "mean"
         if "queue_length_p5" in tl and "queue_length_p95" in tl:
@@ -147,22 +149,22 @@ def plot_day(server_schedule,
         p_col = pick("processing_rate")
         if p_col in tl:
             if "processing_rate_p5" in tl and "processing_rate_p95" in tl:
-                ax3b.fill_between(tb, tl["processing_rate_p5"], tl["processing_rate_p95"], step="post", color="tab:green", alpha=0.2, linewidth=0)
-            l2, = ax3b.step(tb, tl[p_col], where="post", color="tab:green", linewidth=1.5, label=f"processing rate sim ({stat}, p5&p95)")
+                ax3b.fill_between(tb, k * tl["processing_rate_p5"], k * tl["processing_rate_p95"], step="post",
+                                  color="tab:green", alpha=0.2, linewidth=0)
+            l2, = ax3b.step(tb, k * tl[p_col], where="post", color="tab:green", linewidth=1.5,
+                            label=f"processing rate sim ({stat}, p5&p95)")
             handles.append(l2)
         if "theoretical_processing_rate" in tl:
-            l3, = ax3b.step(tb, tl["theoretical_processing_rate"], where="post", color="tab:green", linewidth=1, linestyle="--",
-                            label="theoretical processing rate")
+            l3, = ax3b.step(tb, k * tl["theoretical_processing_rate"], where="post", color="tab:green", linewidth=1,
+                            linestyle="--", label="theoretical processing rate")
             handles.append(l3)
-        ax3b.set_ylabel(f"processing rate (pax / {sim_bin:g} min)")
     else:
         if has_q:
             ax3.stairs(fl_q, x_edges, color="tab:red", linewidth=1.5)
             handles.append(Line2D([0], [0], color="tab:red", lw=1.5, label="queue (fluid)"))
-        rate = proc + (curves["drain"].to_numpy(float) if "drain" in curves else 0.0)
-        ax3b.stairs(rate, x_edges, color="tab:green", linewidth=1.5)
-        handles.append(Line2D([0], [0], color="tab:green", lw=1.5, label="processing rate" + (" (with drain)" if "drain" in curves else "")))
-        ax3b.set_ylabel(f"processing rate (pax / {bm:g} min)")
+        ax3b.stairs(rate_fl, x_edges, color="tab:green", linewidth=1.5)
+        handles.append(Line2D([0], [0], color="tab:green", lw=1.5, label=f"processing rate{drain_txt}"))
+    ax3b.set_ylabel(f"processing rate (pax / {bm:g} min)")
     ax3.set_ylabel("queue (pax)"); ax3.set_ylim(0, queue_max); ax3b.set_ylim(bottom=0)
     ax3b.legend(handles=handles, fontsize=6.5, loc="upper right", handlelength=1.2, borderpad=0.4, labelspacing=0.3)
  
@@ -175,10 +177,16 @@ def plot_day(server_schedule,
     ax.set_xlim(day_start, max(day_start + pd.Timedelta(days=1), tv.iloc[-1] + (tv.iloc[1] - tv.iloc[0])))
  
     sim_txt = ""
-    if sim_metrics:                                   # dict of metrics.wait_metrics
-        sim_txt = f" | wait = {sim_metrics['mean']:.2f} min (p50 {sim_metrics['p50']:.1f}, p95 {sim_metrics['p95']:.1f})"
-    title = f"L: {_shifts_label(sched)} | coverage = {pct:.1%}{sim_txt}"
+    if sim_metrics:
+        sim_txt = f" | wait = {sim_metrics['mean']:.2f} min (p95 {sim_metrics['p95']:.1f}, over 20' {sim_metrics.get('over_20', float('nan')):.1f}%)"
+    if metrics:                                       # dict from schedule_metrics.coverage_metrics (+ budget_ratio), values already computed
+        cov_txt = (f"covered demand = {metrics['coverage']:.1f}% | excess capacity = {metrics['excess_capacity']:.1f}%"
+                   + (f" | budget ratio = {metrics['budget_ratio']:.2f}" if metrics.get("budget_ratio") is not None else ""))
+    else:
+        cov_txt = f"coverage = {pct:.1%}"             # fallback: previous behaviour
+    title = f"L: {_shifts_label(sched)} | {cov_txt}\n{sim_txt}"
     fig.suptitle(f"{title_prefix} {title}" if title_prefix else title, fontsize=10)
+
     fig.autofmt_xdate(rotation=90)
     fig.tight_layout()
     plt.show()
@@ -274,7 +282,7 @@ def plot_blocks(D, blocks, labels, time_values, theta, bin_minutes,
 
     if arrivals is not None and rate_by_label is not None:
         demand_curve = np.asarray(arrivals, dtype=float)[:T]
-        processing_curve = capacity_per_slot(blocks, rate_by_label, T)
+        processing_curve = processing_from_blocks(blocks, rate_by_label, T)
         curves_unit = "pax"
 
     cov, _, _ = coverage_from_arrays(D, blocks, labels, theta)

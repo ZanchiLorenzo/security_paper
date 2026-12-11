@@ -361,7 +361,7 @@ def build_empty_simulation_result(seed, intervals, timebin) -> dict:
         "df_queue_cdf": pd.DataFrame(),
     }
 
-def wait_metrics(df_pax: pd.DataFrame, intervals: list = None) -> dict:
+def wait_metrics(df_pax: pd.DataFrame, intervals: list = None, slot_minutes: float = 15.0, over_min: int = 20) -> dict:
     """
     Compute waiting time metrics for the passengers of the simulation.
     Same metrics as fluid_approx.fluid_stats, from the passengers of the simulation (df_pax of SimulatorResults):
@@ -369,18 +369,38 @@ def wait_metrics(df_pax: pd.DataFrame, intervals: list = None) -> dict:
         mean       total queue time of all the scenarios / passengers of all the scenarios [min]
         p50, p95   median and 95th percentile of the queue time of all the passengers of all the scenarios together [min]
     queue_time = service start - arrival. Every passenger must be served (use a drain_rate), otherwise the wait is not defined.
-    With `intervals` (the schedule that was simulated) also the idle time of the servers:
+    With `intervals` (the schedule that was simulated) also the idle time of the servers and the use of the drain:
         idle_total  open lane-minutes in which the lane is not serving, averaged over the scenarios [lane * min]
+        drain_pax   pax whose service starts after the last server closes (served by the drain), averaged over the scenarios
+        drain_slots slots of slot_minutes (on the grid of the day, as the fluid slots) in which the drain completes the service
+                    of someone, averaged over the scenarios
+    The same definitions as fluid_approx.fluid_stats, so fluid and simulator can be compared.
     """
     q = df_pax["queue_time"].to_numpy(dtype=float)
     if np.isnan(q).any():
         raise ValueError(f"{int(np.isnan(q).sum())} passengers never served: run the simulation with a drain_rate")
     n_scen = int(df_pax["n_scenarios"].iloc[0])
     p50, p95 = np.percentile(q, [50, 95])
-    out = {"total": q.sum() / n_scen, "mean": q.mean(), "p50": float(p50), "p95": float(p95)}
+    out = {"total": q.sum() / n_scen, "mean": q.mean(), "p50": float(p50), "p95": float(p95),
+           "over_" + f"{over_min:g}": float(100.0 * (q > over_min).mean())}
+    
     if intervals is not None:
         out.update(_idle_metrics(df_pax, intervals, n_scen))
+        out.update(_drain_metrics(df_pax, intervals, n_scen, slot_minutes))
     return out
+
+def _drain_metrics(df_pax: pd.DataFrame, intervals: list, n_scen: int, slot_minutes: float) -> dict:
+    """Use of the drain (see wait_metrics): pax served after the closure of the last server, and the slots in which they finish."""
+    open_ends = [pd.Timestamp(iv.end) for iv in intervals if len(iv.server_labels)]
+    if not open_ends:                                              # no server ever open: everybody is served by the drain
+        last_close = pd.Timestamp.min
+    else:
+        last_close = max(open_ends)
+    served = df_pax[df_pax["start_dt"].notna()]
+    drained = served[served["start_dt"] >= last_close]
+    slots = drained["end_dt"].dt.floor(f"{slot_minutes:g}min")
+    n_slots = drained.assign(slot=slots).groupby("scenario_id")["slot"].nunique().sum()
+    return {"drain_pax": len(drained) / n_scen, "drain_slots": float(n_slots) / n_scen}
 
 def _idle_metrics(df_pax: pd.DataFrame, intervals: list, n_scen: int) -> dict:
     """Idle time of the servers: open lane-minutes minus the minutes in which they serve (see wait_metrics)."""

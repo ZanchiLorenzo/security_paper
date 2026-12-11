@@ -38,7 +38,7 @@ torch = {version = "^2.14.0", source = "pytorch-cpu"}
 zuko = "^1.6.0"
 # xgboost serve al compute service per deserializzare pax_model.joblib
 # (joblib.load rimonta l'oggetto xgboost); scikit-learn solo al codice di
-# training in app/services/predictive.py, che gira dai notebook. Nessuno dei
+# training che gira dai notebook. Nessuno dei
 # due e' importato dal backend, e xgboost su Linux si porta dietro
 # nvidia-nccl-cu12 (~200 MB).
 scikit-learn = "^1.5.2"

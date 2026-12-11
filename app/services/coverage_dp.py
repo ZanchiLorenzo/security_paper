@@ -10,6 +10,10 @@ D is the demand grid (rows, T), row r = r-th lane, values in [0, 1]:
 A window of length l starting in slot s is worth  sum_t (d_t - theta)  over its slots: the demand it covers minus theta for
 every slot in which the lane is open (theta = minimum utilization that justifies opening it).
 Everything uses lengths in bins.
+
+Required slots (service hours): a row can be given slots that its windows must cover. In the DP the transition "no window ends
+at t" leaves slot t uncovered, so it is forbidden when t is required; a state that cannot cover them has value -inf, and the
+allocation MILP never chooses it.
 """
 import logging
 from dataclasses import dataclass, field
@@ -134,10 +138,13 @@ def _solve_with_highs(model, time_limit: Optional[float]) -> None:
     quiet = logging.getLogger("highs_quiet")
     quiet.setLevel(logging.CRITICAL)
     opt.config.solver_output_logger = quiet
-    res = opt.solve(model)
+    res = opt.solve(model, load_solutions=False)
     tc = res.solver.termination_condition
+    if tc == pyo.TerminationCondition.infeasible:
+        raise ValueError("allocation MILP infeasible: the budgets cannot cover the required slots (service hours) of every day")
     if tc not in (pyo.TerminationCondition.optimal, pyo.TerminationCondition.maxTimeLimit):
         raise RuntimeError(f"MILP failed: {tc}")
+    model.solutions.load_from(res)
 
 # DP on one row, and on many rows at once
 def solve_coverage_multi(
@@ -145,7 +152,8 @@ def solve_coverage_multi(
     lengths: Sequence[int],
     theta: float,
     max_rects: Optional[dict] = None,
-    bounds: Optional[tuple] = None
+    bounds: Optional[tuple] = None,
+    required: Optional[np.ndarray] = None
 ) -> MultiSolution:
     """
     Exact DP on one row: place disjoint windows of the given lengths, maximizing the sum of their values.
@@ -160,13 +168,18 @@ def solve_coverage_multi(
     bounds : (start_slot, end_slot): every window must lie inside [start_slot, end_slot). The DP runs on that slice of the
              demand (the demand outside is not modified, it is simply not coverable by this row); starts, coverage and
              stats refer to the full row.
+    required : bool[T], slots that the windows must cover (service hours); None = none. Raises ValueError if the budget
+               max_rects cannot cover them.
     """
     d = np.asarray(demand, dtype=np.float64)
     if d.ndim != 1:
         raise ValueError("demand must be 1-D; use solve_coverage_batch_multi for many rows")
+    req = np.zeros(d.size, dtype=bool) if required is None else np.asarray(required, dtype=bool)
     if bounds is not None:
         s0, e0 = _check_bounds(bounds, d.size)
-        sub = solve_coverage_multi(d[s0:e0], lengths, theta, max_rects)
+        if req[:s0].any() or req[e0:].any():
+            raise ValueError("required slots outside the bounds")
+        sub = solve_coverage_multi(d[s0:e0], lengths, theta, max_rects, required=req[s0:e0])
         cov = np.zeros(d.size, dtype=bool)
         cov[s0:e0] = sub.coverage
         return MultiSolution(sub.value, sub.starts + s0, sub.lengths, cov)._fill_stats(d)
@@ -184,6 +197,8 @@ def solve_coverage_multi(
     _check_state_space(T * int(np.prod(shape)), "solve_coverage_multi", limit=20_000_000)
 
     if all(c == 0 for c in caps):
+        if req.any():
+            raise ValueError("no window allowed but the row has required slots")
         empty = np.empty(0, dtype=int)
         return MultiSolution(0.0, empty, empty, np.zeros(T, dtype=bool))._fill_stats(D[0])
 
@@ -193,7 +208,7 @@ def solve_coverage_multi(
     moves = [(i, l, *_axis_slices(m, i)) for i, l in enumerate(lengths) if caps[i] > 0]
 
     for t in range(1, T + 1):
-        F[t] = F[t - 1]
+        F[t] = F[t - 1] if not req[t - 1] else -np.inf          # a required slot cannot be left uncovered
         for i, l, src, dst in moves:
             if t < l or t - l >= n_starts[i]:
                 continue
@@ -203,6 +218,9 @@ def solve_coverage_multi(
             if better.any():
                 cur[better] = cand[better]
                 take[t][dst][better] = i
+
+    if not np.isfinite(F[(T,) + tuple(caps)]):
+        raise ValueError(f"the windows {dict(zip(lengths, caps))} cannot cover the required slots of the row")
 
     # backtrack from the final state (T, caps)
     starts, lens = [], []
@@ -229,20 +247,28 @@ def solve_coverage_batch_multi(
     demand: np.ndarray,
     lengths: Sequence[int],
     theta: Union[float, Sequence[float]],
-    bounds: Optional[tuple] = None
+    bounds: Optional[tuple] = None,
+    required: Optional[np.ndarray] = None
 ) -> np.ndarray:
     """
     Value curves of many rows at once. demand (N, T); theta: a number or one value per row.
     Returns (N, K_1+1, .., K_m+1), lengths sorted ascending: entry [r, k_1, .., k_m] is the best value of row r using
     at most k_i windows of lengths[i], for every i at once. This is the input of allocate_milp.
     bounds : (start_slot, end_slot): windows only inside [start_slot, end_slot); the DP runs on that slice of the demand.
+    required : bool (N, T), slots that the windows of each row must cover (service hours); None = none. The states that cannot
+               cover them have value -inf.
     """
     D = np.asarray(demand, dtype=np.float64)
     if D.ndim != 2:
         raise ValueError("demand must be (N, T)")
+    req = np.zeros(D.shape, dtype=bool) if required is None else np.asarray(required, dtype=bool)
+    if req.shape != D.shape:
+        raise ValueError(f"required must have the shape of demand {D.shape}")
     if bounds is not None:
         s0, e0 = _check_bounds(bounds, D.shape[1])
-        D = D[:, s0:e0]
+        if req[:, :s0].any() or req[:, e0:].any():
+            raise ValueError("required slots outside the bounds")
+        D, req = D[:, s0:e0], req[:, s0:e0]
     _check_demand_range(D)
     theta_rows = _theta_rows(theta, D.shape[0])
     D, lengths, T, n_starts, caps = _prepare(D, lengths)
@@ -252,7 +278,7 @@ def solve_coverage_batch_multi(
     _check_state_space(P * N * int(np.prod(shape)), "solve_coverage_batch_multi", limit=50_000_000)
 
     if all(c == 0 for c in caps):
-        return np.zeros((N,) + shape)
+        return np.where(req.any(axis=1).reshape((N,) + (1,) * m), -np.inf, np.zeros((N,) + shape))
 
     W = _window_values(D, lengths, theta_rows, n_starts)
     moves = [(i, l, *_axis_slices(m, i, lead=1)) for i, l in enumerate(lengths) if caps[i] > 0]
@@ -261,6 +287,7 @@ def solve_coverage_batch_multi(
     for t in range(1, T + 1):
         cur = buf[t % P]
         cur[...] = buf[(t - 1) % P]
+        cur[req[:, t - 1]] = -np.inf                          # rows for which slot t is required: no carry
         for i, l, src, dst in moves:
             if t < l or t - l >= n_starts[i]:
                 continue
@@ -317,15 +344,19 @@ def allocate_milp(
             raise ValueError(f"{name} has lengths {sorted(unknown)} that are not in lengths={lengths}")
 
     # efficient states: removing any window of the state must lower the value
-    efficient = np.ones(curves.shape, dtype=bool)
+    efficient = np.isfinite(curves)                           # -inf: the state cannot cover the required slots of the row
     for j in range(m_len):
         hi = [slice(None)] * curves.ndim; hi[1 + j] = slice(1, None)
         lo = [slice(None)] * curves.ndim; lo[1 + j] = slice(0, -1)
         gain = np.full(curves.shape, np.inf)                  # k_j = 0: nothing to remove
-        gain[tuple(hi)] = curves[tuple(hi)] - curves[tuple(lo)]
+        with np.errstate(invalid="ignore"):
+            gain[tuple(hi)] = curves[tuple(hi)] - curves[tuple(lo)]          # finite - (-inf) = inf: the first feasible state
         efficient &= gain > TIE_EPS
     cells = [(n, r) for n in range(n_days) for r in range(n_layers)]
     states = {(n, r): [tuple(int(x) for x in s) for s in np.argwhere(efficient[n * n_layers + r])] for n, r in cells}
+    empty = [(n, r) for (n, r) in cells if not states[n, r]]
+    if empty:
+        raise ValueError(f"rows {empty[:5]} (day, row) cannot cover their required slots with any number of windows")
     value = lambda n, r, state: float(curves[(n * n_layers + r,) + state])
 
     m = pyo.ConcreteModel()
@@ -380,27 +411,13 @@ def effective_grid(D: np.ndarray, coverages: Sequence) -> np.ndarray:
             n_open += np.asarray(coverages[r], dtype=bool)[:T]
     return out
 
-def fixed_window_solution(demand: np.ndarray, theta: float, start: int, length: int) -> MultiSolution:
-    """
-    A row with one window decided by the user, not by the DP: [start, start + length) on the 1-D demand
-    (the demand the row sees). Same object as solve_coverage_multi returns, so reports and schedules treat it alike.
-    """
-    d = np.asarray(demand, dtype=np.float64)
-    start, length = int(start), int(length)
-    if length < 1 or start < 0 or start + length > d.size:
-        raise ValueError(f"window [{start}, {start + length}) does not fit in T={d.size}")
-    coverage = np.zeros(d.size, dtype=bool)
-    coverage[start:start + length] = True
-    value = float(d[coverage].sum() - float(theta) * length)
-    return MultiSolution(value, np.array([start]), np.array([length]), coverage)._fill_stats(d)
-
 def solve_allocated_multi(
     demand: np.ndarray,
     theta: Union[float, Sequence[float]],
     alloc: MultiAllocation,
     inherit: bool = True,
-    fixed: Optional[dict] = None,
-    bounds: Optional[tuple] = None
+    bounds: Optional[tuple] = None,
+    required: Optional[np.ndarray] = None
 ) -> list:
     """
     Recover the windows of every row, each with its own number of windows per length (alloc.k).
@@ -411,10 +428,8 @@ def solve_allocated_multi(
     windows can fill the slots where a lower row is closed. alloc.k comes from the plain layers. For the true coverage, row
     r is never worse than on its plain layer, which is still a feasible choice.
 
-    fixed : {row: MultiSolution} rows that are already decided (see fixed_window_solution). They are not solved (alloc.k of
-            those rows is ignored) but, like any other row, they count as open lanes for the rows above them.
-    bounds : (start_slot, end_slot): the windows of the free rows must lie inside [start_slot, end_slot) (e.g. the operating
-            hours of the first server). The demand is not modified. Fixed rows are taken as they are.
+    bounds : (start_slot, end_slot): the windows of the free rows must lie inside [start_slot, end_slot)
+    required : bool (N, T), slots that the windows of each row must cover, as in solve_coverage_batch_multi
     """
     D = np.asarray(demand, dtype=np.float64)
     if D.ndim != 2:
@@ -423,22 +438,14 @@ def solve_allocated_multi(
         raise ValueError(f"alloc has {alloc.k.shape[0]} rows, demand has {D.shape[0]}")
     theta_rows = _theta_rows(theta, D.shape[0])
 
-    fixed = fixed or {}
-    for r, sol in fixed.items():
-        if not 0 <= r < D.shape[0] or len(sol.coverage) != D.shape[1]:
-            raise ValueError(f"fixed row {r} does not match the demand grid {D.shape}")
-
     rho = D.sum(axis=0)
     n_open = np.zeros(D.shape[1])
     sols = []
     for r in range(D.shape[0]):
-        if r in fixed:
-            sol = fixed[r]
-        else:
-            row = _inherited_row(rho, n_open) if inherit else D[r]
-            sol = solve_coverage_multi(row, alloc.lengths, float(theta_rows[r]),
-                                       max_rects={l: int(alloc.k[r, j]) for j, l in enumerate(alloc.lengths)},
-                                       bounds=bounds)
+        row = _inherited_row(rho, n_open) if inherit else D[r]
+        sol = solve_coverage_multi(row, alloc.lengths, float(theta_rows[r]),
+                                    max_rects={l: int(alloc.k[r, j]) for j, l in enumerate(alloc.lengths)},
+                                    bounds=bounds, required=None if required is None else required[r])
         sols.append(sol)
         n_open += sol.coverage[:D.shape[1]]
     return sols

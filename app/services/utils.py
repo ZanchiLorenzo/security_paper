@@ -162,11 +162,16 @@ def _mean_processing_time(params: dict, label: str) -> float:
     return float(t)
 
 def mean_processing_rate(server_registry: dict[str, dict]) -> float:
-    """Mean over the servers of their processing rate, in pax per hour."""
+    """
+    Mean of the processing rates of the servers, in pax per hour, weighted by priority: weight = 1 / (priority - min priority + 1)
+    (lower value = favoured: priorities 1, 2, 3 weigh 1, 1/2, 1/3). A server without "priority" gets its position in the registry.
+    With equal priorities it is the plain mean, with equal rates it is that rate.
+    """
     if not server_registry:
         raise ValueError("server_registry is empty.")
-    rates = [60.0 / _mean_processing_time(p, _label_of(k, p)) for k, p in server_registry.items()]
-    return float(np.mean(rates))
+    rates = np.array([60.0 / _mean_processing_time(p, _label_of(k, p)) for k, p in server_registry.items()])
+    prio = np.array([float(p.get("priority", i + 1)) for i, p in enumerate(server_registry.values())])
+    return float(np.average(rates, weights=1.0 / (prio - prio.min() + 1.0)))
 
 def get_processing_rate_by_label(server_registry: dict[str, dict], bin_minutes: float = 15.0) -> dict[str, float]:
     """Processing rate of each server, in pax per bin of bin_minutes, keyed by label."""
@@ -194,6 +199,29 @@ def sort_labels_by_priority(server_registry: dict[str, dict]) -> list[str]:
     if len(set(labels)) != len(labels):
         raise ValueError("server labels in the registry must be unique.")
     return labels
+
+_FIXED_KEYS = {"label", "processing_rate", "processing_unit", "start_time", "end_time"}
+
+def _hhmm(x) -> pd.Timedelta:
+    """'HH:MM' (or 'HH:MM:SS'; '24:00' = midnight) -> time since midnight."""
+    x = str(x)
+    return pd.Timedelta(x if x.count(":") == 2 else f"{x}:00")
+
+def _fixed_lane(fixed_server: dict, dt: float, taken: set):
+    """fixed_server -> (label, pax per slot, start, end). The fixed lane is not in the registry."""
+    bad = set(fixed_server) ^ _FIXED_KEYS
+    if bad:
+        raise ValueError(f"fixed_server needs exactly the keys {sorted(_FIXED_KEYS)}; wrong or missing: {sorted(bad)}")
+    label = str(fixed_server["label"])
+    if label in taken:
+        raise ValueError(f"fixed_server label {label!r} is also in server_registry")
+    rate, unit = float(fixed_server["processing_rate"]), float(fixed_server["processing_unit"])
+    if rate <= 0 or unit <= 0:
+        raise ValueError("fixed_server: processing_rate and processing_unit must be > 0")
+    lo, hi = _hhmm(fixed_server["start_time"]), _hhmm(fixed_server["end_time"])
+    if not lo < hi:
+        raise ValueError(f"fixed_server: start_time {fixed_server['start_time']} must be before end_time {fixed_server['end_time']}")
+    return label, rate * dt / unit, lo, hi
 
 # parsing server schedule and intervals
 
