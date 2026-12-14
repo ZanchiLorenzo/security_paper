@@ -4,7 +4,7 @@ Simulated annealing on a weekly schedule (e.g. the one of the DP-MILP-DP pipelin
     res_sa, trace = simulated_annealing(res_dp, arrivals, drain_rate=drain_rate, length_per_day=length_per_day)
     plot_annealing_trace(trace)
 
-Starts from a ScheduleResult (results.py) of any method and returns one: lanes, rates, fixed lane and allowed lengths are
+Starts from a ScheduleResult (results.py) of any method and returns one: lanes, rates and allowed lengths are
 those of the start result. info: status, solve_seconds, gap (nan), wait_mean (fluid mean wait of the best schedule [min]),
 wait_start (the same for the start schedule), n_iter, n_accepted, scope.
 
@@ -22,7 +22,7 @@ Moves (one window at a time; the number of windows of each length never changes,
     shift     move the window by +-1..max_step slots, inside its day
     jump      move the window to a random start, inside its day            (prob. p_jump: escape local minima)
     transfer  move the window to a random start of another day             (prob. p_transfer, scope="week" only)
-    length_per_day (daily budget) is respected by the transfers. The fixed lane (start.fixed_label) never moves.
+    length_per_day (daily budget) is respected by the transfers.
 
 Service hours (service_hours, as in the MILP): at least one lane open in every required slot. A move that leaves more required
 slots uncovered than before is not proposed; every uncovered slot costs a penalty in the energy (1000 min of mean wait), so a
@@ -62,7 +62,6 @@ class _Plan:
         self.rates = dict(start.rates)
         self.lengths = start.lengths
         self.drain_rate, self.refine = drain_rate, refine
-        self.fixed_label = start.fixed_label
         self.length_per_day = {round(float(h), 6): int(v) for h, v in (length_per_day or {}).items()}
 
         # service hours: required slots of every day (at least one lane open), on the day grid
@@ -77,26 +76,20 @@ class _Plan:
             bounds = (first, self.T)
         self.b0, self.b1 = max(0, int(bounds[0])), min(self.T, int(bounds[1]))
 
-        # lanes of the same rate = one group; the fixed lane is out of the groups
-        free = [lab for lab in self.rates if lab != self.fixed_label]
+        # lanes of the same rate = one group
         groups = {}
-        for lab in free:
+        for lab in self.rates:
             groups.setdefault(round(self.rates[lab], 9), []).append(lab)
         self.mu = [mu for mu in groups]
         self.labels_of = [groups[mu] for mu in groups]
         self.size = np.array([len(v) for v in self.labels_of])
         group_of = {lab: g for g, labs in enumerate(self.labels_of) for lab in labs}
 
-        # windows [day, group, start slot, length slots], and the fixed lane as given, from the windows table
+        # windows [day, group, start slot, length slots], from the windows table
         day_pos = {d: n for n, d in enumerate(self.days)}
-        wins, self.fixed_windows = [], {n: [] for n in range(self.N)}
-        self.fixed_cap = np.zeros((self.N, self.T))
+        wins = []
         for w in start.windows.itertuples(index=False):
             n, s0, l = day_pos[w.day], int(w.start_slot), int(w.length_slots)
-            if w.fixed:
-                self.fixed_windows[n].append((s0, l))
-                self.fixed_cap[n, s0:s0 + l] += self.rates[w.lane]
-                continue
             if l > self.b1 - self.b0:
                 raise ValueError(f"day {w.day}, lane {w.lane!r}: window of {l} slots does not fit in the allowed slots [{self.b0}, {self.b1}]")
             s0 = min(max(s0, self.b0), self.b1 - l)           # a window of the start schedule outside the bounds is moved inside
@@ -115,8 +108,8 @@ class _Plan:
             self.count[n, l] = self.count.get((n, l), 0) + 1
         self.cap = np.array([self._capacity(n) for n in range(self.N)])
         self.E = np.array([self._total(n, self.cap[n]) for n in range(self.N)])
-        # lanes open per (day, slot), the fixed lane included, and required slots left uncovered per day
-        self.tot = (self.fixed_cap > 0).astype(int) + self.open.sum(axis=1)
+        # lanes open per (day, slot), and required slots left uncovered per day
+        self.tot = self.open.sum(axis=1)
         self.gap = np.array([self._gaps(n, self.tot[n]) for n in range(self.N)])
         self.pen = 1000.0 * max(self.pax, 1.0)              # penalty of an uncovered slot [pax * min] = 1000 min of mean wait
         for n in range(self.N):
@@ -125,7 +118,7 @@ class _Plan:
 
     # -- capacity and energy
     def _capacity(self, n):
-        return self.fixed_cap[n] + sum(mu * self.open[n, g] for g, mu in enumerate(self.mu))
+        return sum((mu * self.open[n, g] for g, mu in enumerate(self.mu)), np.zeros(self.T))
 
     def _total(self, n, cap):
         """Total waiting time of day n [pax * min] with capacity `cap`."""
@@ -336,12 +329,11 @@ def _to_result(plan: _Plan, arrivals, t0, n_iter, n_acc, E_start, scope) -> Sche
     """Best windows -> lanes (first fit) -> ScheduleResult."""
     windows = []
     for n, day in enumerate(plan.days):
-        windows += [(day, plan.fixed_label, s, l) for s, l in plan.fixed_windows[n]]
         for g, labs in enumerate(plan.labels_of):
             wins = [(int(s), int(l)) for d, gg, s, l in plan.W if d == n and gg == g]
             for lab, ws in first_fit(wins, labs).items():
                 windows += [(day, lab, s, l) for s, l in ws]
-    res = build_result("annealing", arrivals, plan.rates, windows, plan.lengths, fixed_label=plan.fixed_label, days=plan.days)
+    res = build_result("annealing", arrivals, plan.rates, windows, plan.lengths, days=plan.days)
     total = sum(plan._total(n, res.df_curves[day]["processing"].to_numpy(float)) for n, day in enumerate(plan.days))
     tot = np.array([(res.df_curves[day]["servers"].map(len) > 0).to_numpy() for day in plan.days])
     gaps = int((plan.req & ~tot).sum())

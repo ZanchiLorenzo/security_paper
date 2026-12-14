@@ -137,7 +137,7 @@ def _drain_served(arrivals, capacity, refine, drain_rate=None):
 def fluid_stats(arrivals, capacity, bin_minutes, refine=15, drain_rate=None, lanes=None, over_min: int = 20):
     """
     Wait [min] of the fluid FIFO queue (passenger-weighted distribution over the arrival times):
-        total      sum of the waits of all the passengers [pax * min] (the objective of the weekly MILP)
+        total      sum of the waits of all the passengers [pax * min]
         mean       total / passengers [min]
         p50, p95   median and 95th percentile of the wait [min]
         drain_pax, drain_slots   pax served after the last lane closes by the drain, and the slots in which this happens

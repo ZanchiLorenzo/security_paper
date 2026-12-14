@@ -8,19 +8,17 @@ A method only produces its windows, (day, lane, start slot, length in slots); bu
 from the arrivals.
 
     method       "pipeline", "milp", "annealing"
-    windows      DataFrame, one row per window, the fixed lane included:
-                 day, lane, length_h, start, end, start_slot, length_slots, fixed
+    windows      DataFrame, one row per window
                  slots on the day grid of the arrivals (security_class.arrivals_by_day: slot 0 = midnight)
     schedules    {day: {lane: [(start, end), ...]}}, every lane of `labels`, empty list if never open
                  (the format of utils.server_schedule_to_intervals and of the simulator)
     df_curves    {day: DataFrame} on the day grid: time, demand (pax per slot), processing (pax per slot the open lanes can
                  serve), servers (open lanes, in priority order). No queue: the queue depends on the drain assumption and
                  is computed by schedule_metrics.fluid_curves
-    labels       lane labels in priority order, the fixed lane first
+    labels       lane labels in priority order
     rates        {lane: pax per slot}, same order as labels
     lengths      allowed window lengths [h]
     bin_minutes  slot length [min]
-    fixed_label  label of the fixed lane, None if there is none
     info         what the method reports about its own run. Always: status, solve_seconds, gap (nan if it does not apply);
                  then the keys of the method (see its docstring)
     extras       objects of one method only (pipeline: demand grids and allocation)
@@ -32,7 +30,7 @@ from typing import Iterable, Optional
 import numpy as np
 import pandas as pd
 
-WINDOW_COLUMNS = ["day", "lane", "length_h", "start", "end", "start_slot", "length_slots", "fixed"]
+WINDOW_COLUMNS = ["day", "lane", "length_h", "start", "end", "start_slot", "length_slots"]
 
 @dataclasses.dataclass(eq=False)
 class ScheduleResult:
@@ -45,7 +43,6 @@ class ScheduleResult:
     rates: dict
     lengths: tuple
     bin_minutes: float
-    fixed_label: Optional[str]
     info: dict
     extras: dict = dataclasses.field(default_factory=dict)
 
@@ -55,10 +52,10 @@ class ScheduleResult:
 
     @property
     def windows_by_day(self) -> dict:
-        """day -> {length [h]: windows opened that day}, the fixed lane left out (it does not use the budgets)."""
+        """day -> {length [h]: windows opened that day}"""
         lengths = np.array(self.lengths, dtype=float)
         out = {day: {h: 0 for h in self.lengths} for day in self.days}
-        for w in self.windows[~self.windows["fixed"]].itertuples(index=False):
+        for w in self.windows.itertuples(index=False):
             out[w.day][self.lengths[int(np.argmin(np.abs(lengths - w.length_h)))]] += 1
         return out
 
@@ -70,13 +67,18 @@ class ScheduleResult:
 
     @property
     def windows_total(self) -> int:
-        """Windows opened over all the days and lengths, the fixed lane left out."""
-        return int((~self.windows["fixed"]).sum())
+        """Windows opened over all the days and lengths"""
+        return int(len(self.windows))
 
 # -- shared by the methods
 def first_fit(windows, labels) -> dict:
-    """Windows [(start, length)] of interchangeable lanes -> {lane: windows}; first fit by start time is exact on intervals."""
-    free_at, out = {r: -1 for r in labels}, {r: [] for r in labels}
+    """
+    Windows [(start, length)] of interchangeable lanes -> {lane: windows}. `labels` are in priority order, best first.
+    The windows are scanned by start slot and, at the same start, the longest first; each one goes to the first lane
+    (in priority order) that is free at its start. It fails only if more windows are open in a slot than there are lanes,
+    so the choice among the free lanes (here: the priority) does not affect feasibility.
+    """
+    free_at, out = {r: 0 for r in labels}, {r: [] for r in labels}
     for s, l in sorted(windows, key=lambda w: (w[0], -w[1])):
         r = next((r for r in labels if free_at[r] <= s), None)
         if r is None:
@@ -84,16 +86,6 @@ def first_fit(windows, labels) -> dict:
         out[r].append((s, l))
         free_at[r] = s + l
     return out
-
-def slots_between(tod: pd.TimedeltaIndex, lo, hi) -> tuple:
-    """
-    (start_slot, length_slots) of the slots of the day grid `tod` that start in [lo, hi): how every method puts the fixed
-    lane on the grid.
-    """
-    on = np.flatnonzero(np.asarray((tod >= lo) & (tod < hi)))
-    if not on.size:
-        raise ValueError(f"operating hours [{lo}, {hi}) contain no slot of the day grid")
-    return int(on[0]), int(on[-1] - on[0] + 1)
 
 def _time_of_day(x, day) -> pd.Timedelta:
     """'HH:MM', datetime.time, Timedelta (time of day) or Timestamp (absolute, on `day` or after) -> time from the midnight of day."""
@@ -132,20 +124,22 @@ def service_slots(service_hours, days, tod: pd.TimedeltaIndex) -> dict:
     return out
 
 def service_gaps(res: "ScheduleResult", service_hours) -> dict:
-    """{day: slots of the service hours in which no lane (fixed lane included) is open}: 0 everywhere = the service is covered."""
+    """{day: slots of the service hours in which no lane is open}: 0 everywhere = the service is covered."""
     req = service_slots(service_hours, res.days, pd.TimedeltaIndex(res.df_curves[res.days[0]]["time"] - res.days[0]))
     return {day: int(sum(1 for t in req[day] if not res.df_curves[day]["servers"].iloc[t])) for day in res.days}
 
 def build_result(method: str, arrivals: pd.DataFrame, rates: dict, windows: Iterable, lengths,
-                 fixed_label: Optional[str] = None, info: Optional[dict] = None, extras: Optional[dict] = None,
+                 info: Optional[dict] = None, extras: Optional[dict] = None,
                  days: Optional[list] = None) -> ScheduleResult:
     """
     The only constructor of ScheduleResult.
 
     arrivals    DataFrame days x slots on the day grid (security_class.arrivals_by_day)
-    rates       {lane: pax per slot}, priority order, the fixed lane first
-    windows     iterable of (day, lane, start_slot, length_slots), slots on the day grid, the fixed lane included
+    rates       {lane: pax per slot}, priority order
+    windows     iterable of (day, lane, start_slot, length_slots), slots on the day grid
     lengths     allowed window lengths [h]
+    info        additional information about the result
+    extras      additional data about the result
     days        days of the result, in order (default: every day of the arrivals)
     Checks that every window lies inside the day grid and that the windows of a lane do not overlap.
     """
@@ -158,7 +152,6 @@ def build_result(method: str, arrivals: pd.DataFrame, rates: dict, windows: Iter
     rates = {str(k): float(v) for k, v in rates.items()}
     labels = list(rates)
     lane_pos = {lab: i for i, lab in enumerate(labels)}
-    fixed_label = None if fixed_label is None else str(fixed_label)
 
     # windows table, sorted by day, lane (priority order) and start
     rows = []
@@ -172,10 +165,9 @@ def build_result(method: str, arrivals: pd.DataFrame, rates: dict, windows: Iter
             raise ValueError(f"day {day}, lane {lane!r}: window [{s}, {s + l}) is outside the day grid (T={T})")
         start = pd.Timestamp(day) + tod[s]
         rows.append(dict(day=day, lane=lane, length_h=l * bin_minutes / 60.0, start=start, end=start + l * step,
-                         start_slot=s, length_slots=l, fixed=lane == fixed_label, _d=day_pos[day], _r=lane_pos[lane]))
+                         start_slot=s, length_slots=l, _d=day_pos[day], _r=lane_pos[lane]))
     win = pd.DataFrame(rows, columns=WINDOW_COLUMNS + ["_d", "_r"])
     win = win.sort_values(["_d", "_r", "start_slot"]).drop(columns=["_d", "_r"]).reset_index(drop=True)
-    win["fixed"] = win["fixed"].astype(bool)
 
     # schedule and curves of every day
     schedules, curves = {}, {}
@@ -199,4 +191,4 @@ def build_result(method: str, arrivals: pd.DataFrame, rates: dict, windows: Iter
     info = {"status": "ok", "solve_seconds": float("nan"), "gap": float("nan"), **(info or {})}
     return ScheduleResult(method=method, windows=win, schedules=schedules, df_curves=curves, labels=labels, rates=rates,
                           lengths=tuple(sorted(float(h) for h in lengths)), bin_minutes=bin_minutes,
-                          fixed_label=fixed_label, info=info, extras=dict(extras or {}))
+                          info=info, extras=dict(extras or {}))

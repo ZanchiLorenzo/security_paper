@@ -8,17 +8,15 @@ Inputs
     lengths         allowed window lengths, in hours
     length_total    {length [h]: max number of windows of that length over the whole horizon}
     length_per_day   {length [h]: max number of windows of that length on each day}
-    fixed_server    optional dict, separate from the registry: {"label", "processing_rate", "processing_unit" [min], "start_time",
-                    "end_time"} ("HH:MM"). A lane that serves processing_rate pax every processing_unit minutes and is open between
-                    start_time and end_time on every day; it is not optimised and does not use the budgets.
-    drain_rate      pax per hour served once all the lanes are closed, the fixed one included (the drain of the simulator and of
-                    fluid_approx). The queue left at midnight is served by the drain in E extra slots after midnight, with no
-                    arrivals; every passenger is served, so the model is feasible for every budget. None = no drain: the queue
-                    must be empty at midnight (the model can then be infeasible).
-    service_hours   optional service hours: at least one lane (any lane, the fixed one included) must be open in every slot that
-                    overlaps [start, end). (start, end) for every day or {day: (start, end)}, as "HH:MM" or Timestamps (see
-                    results.service_slots; results.service_hours_from_flights builds them from the departures). The windows that
-                    provide this service use the budgets like any other window. None = no service required.
+    drain_rate      pax per hour served once all the lanes are closed (the drain of the simulator and of fluid_approx). The queue
+                    left when the last window closes is served by the drain, and its waiting time is counted in the objective; the
+                    drain works until the queue is empty, in E extra slots after midnight with no arrivals. Every passenger is
+                    served, so the model is feasible for every budget. None = no drain: the queue must be empty at midnight (the
+                    model can then be infeasible).
+    service_hours   optional service hours: at least one lane must be open in every slot that overlaps [start, end).
+                    (start, end) for every day or {day: (start, end)}, as "HH:MM" or Timestamps (see results.service_slots;
+                    results.service_hours_from_flights builds them from the departures). The windows that provide this service
+                    use the budgets like any other window. None = no service required.
     same_windows    optional consistency between days: the windows (length, start) of this set are the same on every day, i.e.
                     y[n,g,l,s] = y[n',g,l,s] for every pair of days n != n', every group g and every (l, s) of the set. The set is
                     given as pairs (length [h], start "HH:MM"); a start None stands for all the starts of that length; "all" for
@@ -29,12 +27,11 @@ dt = slot length in minutes,
 a[n,t] = expected arrivals in slot t, mu_g = pax per slot of each lane of rate group g.
 y[n,g,l,s] (integer) = windows of length l starting in slot s on lanes of group g. Lanes with the same rate are interchangeable;
 the windows are assigned to lanes afterwards with first fit, which is exact for intervals.
-Service hours: sum_g u[n,g,t] + 1[fixed lane open in t] >= 1 for every required slot t of day n (slots with the fixed lane open
-are left out, the constraint holds there already).
-With the drain (d = pax per slot): z[n,t] (binary, t < T) = 1 if the drain is active in slot t; nondecreasing in t, 0 while the
-fixed lane is open, and no lane open where it is 1; the capacity of slot t gets + d z[n,t]. Slots T .. T+E-1 come after midnight:
-no arrivals, no lane, capacity d, queue empty at the end. E = slots the drain needs to empty the largest queue the fixed lane alone
-would leave at midnight, an upper bound of the queue at midnight of any schedule.
+Service hours: sum_g u[n,g,t] >= 1 for every required slot t of day n.
+With the drain (d = pax per slot): z[n,t] (binary, t < T) = 1 if the drain is active in slot t; nondecreasing in t, and no lane open
+where it is 1; the capacity of slot t gets + d z[n,t]. Slots T .. T+E-1 come after midnight: no arrivals, no lane, capacity d, queue
+empty at the end. E = ceil(max_n sum_t a[n,t] / d): the drain alone can clear any queue, since the queue at midnight is at most
+the demand of the day.
 
 Output: a ScheduleResult (results.py). info: status, solve_seconds, gap, bound, wait_area (waiting time of the model, area
 under Q, pax * min), wait_mean (wait_area / pax), n_integers, drain_rate, and, with the drain, drain_used (the drain served
@@ -50,11 +47,11 @@ import pandas as pd
 import math
 import pyomo.environ as pyo
 
-from app.services.utils import get_processing_rate_by_label, sort_labels_by_priority, _fixed_lane
-from app.services.results import ScheduleResult, build_result, first_fit, slots_between, service_slots
+from app.services.utils import get_processing_rate_by_label, sort_labels_by_priority
+from app.services.results import ScheduleResult, build_result, first_fit, service_slots
 
 class MILPInfeasible(RuntimeError):
-    """Proved infeasible: with these budgets the queue cannot be empty at midnight or the service hours cannot be covered."""
+    """Proved infeasible: with these budgets the queue cannot be empty at midnight (without drain) or the service hours cannot be covered."""
 
 class MILPNoSolution(RuntimeError):
     """Time limit reached without any feasible solution: unknown, not proved infeasible."""
@@ -71,12 +68,8 @@ class _Setup:
     a: np.ndarray                # (N, T) arrivals of the model slots
     d: Optional[float]           # pax per slot served by the drain, None = no drain
     E: int                       # slots after midnight, in which only the drain works (0 without drain)
-    rates: dict
-    fixed_cap: np.ndarray        # (T,) capacity of the fixed lane
-    fixed_label: Optional[str]
-    lo_f: Optional[pd.Timedelta]
-    hi_f: Optional[pd.Timedelta]
-    G: list                      # [(mu, [labels])] free lanes grouped by rate
+    rates: dict                  # {lane: pax per slot}, priority order
+    G: list                      # [(mu, [labels])] lanes grouped by rate
     hours: list
     cells: dict                  # length [h] -> slots
     wb: dict                     # week budget {length: max windows}
@@ -84,7 +77,7 @@ class _Setup:
     cover: dict                  # length -> for every slot t, the start slots of the windows that cover t
     idx: list                    # index set of y: (day, group, length, start slot)
     same: list                   # set C of consistency between days: [(length [h], start slot)]
-    open_slots: list             # [day n] -> model slots of the service hours without the fixed lane (at least one lane open)
+    open_slots: list             # [day n] -> model slots of the service hours (at least one lane open)
 
 def _same_pairs(same_windows, hours, cells, tod, T, dt) -> list:
     """Set C of (length [h], start slot of the model) whose windows are the same on every day (see module docstring)."""
@@ -110,7 +103,7 @@ def _same_pairs(same_windows, hours, cells, tod, T, dt) -> list:
         pairs.add((h, int(round(s))))
     return sorted(pairs)
 
-def _setup(arrivals, server_registry, lengths, week_budget, day_budget, fixed_server, same_windows=None,
+def _setup(arrivals, server_registry, lengths, week_budget, day_budget, same_windows=None,
            drain_rate=None, service_hours=None) -> _Setup:
     A_full = arrivals.copy()
     tod_full = pd.TimedeltaIndex(A_full.columns)
@@ -131,17 +124,11 @@ def _setup(arrivals, server_registry, lengths, week_budget, day_budget, fixed_se
 
     rates, _ = get_processing_rate_by_label(server_registry, dt)
     rates = {str(k): float(v) for k, v in rates.items()}
-    free = {str(lab): rates[str(lab)] for lab in sort_labels_by_priority(server_registry)}   # lanes to optimise, priority order
-    if not free:
+    rates = {str(lab): rates[str(lab)] for lab in sort_labels_by_priority(server_registry)}   # lanes to optimise, priority order
+    if not rates:
         raise ValueError("server_registry has no lane to optimise")
-    fixed_cap, fixed_label, lo_f, hi_f = np.zeros(T), None, None, None
-    rates = dict(free)
-    if fixed_server is not None:                               # fixed lane: separate from the registry, out of the optimisation
-        fixed_label, mu_f, lo_f, hi_f = _fixed_lane(fixed_server, dt, set(free))
-        fixed_cap[np.asarray((tod >= lo_f) & (tod < hi_f))] = mu_f
-        rates = {fixed_label: mu_f, **free}                           # in the output the fixed lane comes first
     groups = {}
-    for lab, mu in free.items():
+    for lab, mu in rates.items():
         groups.setdefault(round(float(mu), 9), []).append(lab)
     G = list(groups.items())
 
@@ -149,31 +136,35 @@ def _setup(arrivals, server_registry, lengths, week_budget, day_budget, fixed_se
     cells = {h: int(round(h * 60.0 / dt)) for h in hours}
     if any(abs(cells[h] * dt / 60.0 - h) > 1e-9 for h in hours):
         raise ValueError(f"lengths {hours} h are not a multiple of the slot ({dt:g} min)")
-    if max(cells.values()) > T:
-        raise ValueError("longest window does not fit between the first arrival and midnight")
+    all_hours = hours
+    hours = [h for h in hours if cells[h] <= T]              # a window longer than the horizon cannot be opened: left out
+    if not hours:
+        raise ValueError("no window length fits between the first arrival (or required service) and midnight")
+    cells = {h: cells[h] for h in hours}
     wb = {float(h): v for h, v in (week_budget or {}).items()}
     db = {float(h): v for h, v in (day_budget or {}).items()}
     for name, b in (("length_total", wb), ("length_per_day", db)):
-        bad = set(b) - set(hours)
+        bad = set(b) - set(all_hours)
         if bad:
-            raise ValueError(f"{name} has lengths {sorted(bad)} that are not in lengths={hours}")
+            raise ValueError(f"{name} has lengths {sorted(bad)} that are not in lengths={all_hours}")
+    wb = {h: v for h, v in wb.items() if h in cells}         # budgets of the left-out lengths do not apply
+    db = {h: v for h, v in db.items() if h in cells}
 
-    # drain: pax per slot, and the slots after midnight it needs for the largest possible queue at midnight (the queue that the
-    # fixed lane alone leaves: windows and drain can only lower it)
+    # drain: pax per slot, and the slots after midnight it needs to clear the largest possible queue at midnight (the whole
+    # demand of the busiest day: the windows and the drain can only lower it)
     d, E = None, 0
     if drain_rate is not None:
         if drain_rate <= 0:
             raise ValueError("drain_rate must be > 0 (or None: no drain)")
         d = float(drain_rate) * dt / 60.0
-        tails = np.cumsum((a - fixed_cap[None, :])[:, ::-1], axis=1)
-        E = int(np.ceil(max(0.0, float(tails.max())) / d - 1e-9))
+        E = int(np.ceil(float(a.sum(axis=1).max()) / d - 1e-9))
 
     cover = {h: [list(range(max(0, t - cells[h] + 1), min(t, T - cells[h]) + 1)) for t in range(T)] for h in hours}
     idx = [(n, g, h, s) for n in range(N) for g in range(len(G)) for h in hours for s in range(T - cells[h] + 1)]
     same = _same_pairs(same_windows, hours, cells, tod, T, dt)
-    open_slots = [[t - off for t in req_full[day] if fixed_cap[t - off] <= 0] for day in A.index]   # model grid, no fixed lane
-    return _Setup(A_full, tod_full, dt, off, list(A.index), a, d, E, rates, fixed_cap, fixed_label,
-                  lo_f, hi_f, G, hours, cells, wb, db, cover, idx, same, open_slots)
+    open_slots = [[t - off for t in req_full[day]] for day in A.index]                    # model grid
+    return _Setup(A_full, tod_full, dt, off, list(A.index), a, d, E, rates, G, hours, cells, wb, db, cover, idx, same,
+                  open_slots)
 
 def _solve(m, time_limit, mip_gap, verbose):
     """appsi_highs. Returns (termination condition, best bound). Raises RuntimeError if infeasible or failed."""
@@ -208,19 +199,16 @@ def _solve(m, time_limit, mip_gap, verbose):
 def _result(m, S: _Setup, tc, bound: float, wait_area: float, t0: float) -> ScheduleResult:
     """Windows of the solved model -> ScheduleResult. wait_area: total waiting time of the model [pax * min]."""
     chosen = [(i, int(round(pyo.value(m.y[i])))) for i in S.idx if pyo.value(m.y[i]) > 0.5]
-    fixed_slots = slots_between(S.tod_full, S.lo_f, S.hi_f) if S.fixed_label is not None else None
     windows = []
     for n, day in enumerate(S.days):
-        if fixed_slots is not None:
-            windows.append((day, S.fixed_label) + fixed_slots)
         for g, (mu, labs) in enumerate(S.G):                                 # windows of a group -> its lanes
             wins = [(s, S.cells[h]) for (nn, gg, h, s), k in chosen if nn == n and gg == g for _ in range(k)]
             for lab, ws in first_fit(wins, labs).items():
                 windows += [(day, lab, S.off + s, l) for s, l in ws]       # model slot -> day grid
 
+    N, T = S.a.shape
     drain = {}
     if S.d is not None:                                  # slots in which the drain served someone: active, with pax to serve
-        N, T = S.a.shape
         for n, day in enumerate(S.days):
             used = 0
             for t in range(T + S.E):
@@ -232,12 +220,13 @@ def _result(m, S: _Setup, tc, bound: float, wait_area: float, t0: float) -> Sche
     n_pax = float(S.a.sum())
     info = dict(status=str(tc), solve_seconds=time.time() - t0,
                 gap=abs(obj - bound) / abs(obj) if np.isfinite(bound) and obj else float("nan"), bound=bound,
-                wait_area=wait_area, wait_mean=wait_area / n_pax if n_pax > 0 else float("nan"), n_integers=len(S.idx),
+                wait_area=wait_area, wait_mean=wait_area / n_pax if n_pax > 0 else float("nan"),
+                n_integers=len(S.idx) + (N * T if S.d is not None else 0),
                 drain_rate=None if S.d is None else S.d * 60.0 / S.dt)
     if S.d is not None:
         info.update(drain_used=any(v > 0 for v in drain.values()), drain_slots=int(sum(drain.values())),
                     drain_slots_by_day=drain)
-    return build_result("milp", S.A_full, S.rates, windows, S.hours, fixed_label=S.fixed_label, info=info, days=S.days)
+    return build_result("milp", S.A_full, S.rates, windows, S.hours, info=info, days=S.days)
 
 # model: minimum waiting time
 def _build_model(S: _Setup):
@@ -263,11 +252,11 @@ def _build_model(S: _Setup):
     # lanes of group g open in slot t: windows of any length that start in a slot covering t
     opened = {(n, g, t): pyo.quicksum(m.y[n, g, h, s] for h in S.hours for s in S.cover[h][t])
               for n in range(N) for g in range(n_groups) for t in range(T)}
-    # capacity of slot t (pax): open lanes of every group at their rate, the fixed lane and the drain; after midnight the drain
+    # capacity of slot t (pax): open lanes of every group at their rate, and the drain; after midnight only the drain
     def capacity(n, t):
         if t >= T:
             return S.d
-        cap = pyo.quicksum(float(mu) * opened[n, g, t] for g, (mu, _) in enumerate(S.G)) + float(S.fixed_cap[t])
+        cap = pyo.quicksum(float(mu) * opened[n, g, t] for g, (mu, _) in enumerate(S.G))
         return cap + S.d * m.z[n, t] if drain else cap
 
     # ---- constraints
@@ -280,11 +269,8 @@ def _build_model(S: _Setup):
             # a group cannot have more lanes open than it owns, and none where the drain is active
             for g, (mu, labs) in enumerate(S.G):
                 m.lanes.add(opened[n, g, t] <= len(labs) * ((1 - m.z[n, t]) if drain else 1))
-            if drain:
-                if t < T - 1:                            # once active, the drain stays active
-                    m.drain.add(m.z[n, t] <= m.z[n, t + 1])
-                if S.fixed_cap[t] > 0:                   # no drain while the fixed lane is open
-                    m.z[n, t].fix(0)
+            if drain and t < T - 1:                      # once active, the drain stays active
+                m.drain.add(m.z[n, t] <= m.z[n, t + 1])
         for t in range(TE):
             # queue balance: queue at the end of slot t >= queue before + arrivals - capacity (equality at the optimum)
             a_t = float(S.a[n, t]) if t < T else 0.0
@@ -292,7 +278,7 @@ def _build_model(S: _Setup):
         # nobody is left in the queue at the end: at midnight without drain, after the slots of the drain with it
         m.empty.add(m.Q[n, TE - 1] <= 0)
 
-    # service hours: at least one lane open in every required slot (the slots with the fixed lane open are left out)
+    # service hours: at least one lane open in every required slot
     m.service = pyo.ConstraintList()
     for n in range(N):
         for t in S.open_slots[n]:
@@ -322,7 +308,7 @@ def _build_model(S: _Setup):
 
 # model: minimum waiting time
 def solve_weekly_milp(arrivals: pd.DataFrame, server_registry: dict,
-                      lengths, length_total: Optional[dict] = None, length_per_day: Optional[dict] = None, fixed_server: Optional[dict] = None,
+                      lengths, length_total: Optional[dict] = None, length_per_day: Optional[dict] = None,
                       window_cost: float = 1e-6, time_limit: Optional[float] = None, mip_gap: float = 0.0,
                       verbose: bool = False, same_windows=None, drain_rate: Optional[float] = None,
                       service_hours=None) -> ScheduleResult:
@@ -331,14 +317,13 @@ def solve_weekly_milp(arrivals: pd.DataFrame, server_registry: dict,
     drain_rate : pax per hour served once all the lanes are closed (see the module docstring); None = queue empty at midnight.
     service_hours : slots in which at least one lane must be open (see the module docstring); None = no service required.
     same_windows : windows (length, start) that must be the same on every day (None, "all" or [(length_h, "HH:MM"), ...]).
-    window_cost : tiny cost per window so that a window with no effect on the queue is not opened.
+    window_cost : tiny cost per window, in the units of the objective (waiting time in pax * hours)
     time_limit : seconds; mip_gap: relative gap.
     """
-    S = _setup(arrivals, server_registry, lengths, length_total, length_per_day, fixed_server, same_windows, drain_rate,
-               service_hours)
+    S = _setup(arrivals, server_registry, lengths, length_total, length_per_day, same_windows, drain_rate, service_hours)
     m, wait_area = _build_model(S)
     # objective: waiting time + tiny cost per window
-    m.obj = pyo.Objective(expr=wait_area + float(window_cost) * pyo.quicksum(m.y[i] for i in S.idx), sense=pyo.minimize)
+    m.obj = pyo.Objective(expr=wait_area / 60.0 + float(window_cost) * pyo.quicksum(m.y[i] for i in S.idx), sense=pyo.minimize)
 
     t0 = time.time()
     tc, bound = _solve(m, time_limit, mip_gap, verbose)
@@ -346,8 +331,8 @@ def solve_weekly_milp(arrivals: pd.DataFrame, server_registry: dict,
 
 # minimum weekly budget with which model A is feasible
 def min_windows_to_clear(arrivals: pd.DataFrame, server_registry: dict, length: float, day_budget: Optional[int] = None,
-                         fixed_server: Optional[dict] = None, time_limit: Optional[float] = None,
-                         verbose: bool = False, same_windows=None, service_hours=None) -> dict:
+                         time_limit: Optional[float] = None, verbose: bool = False, same_windows=None,
+                         service_hours=None) -> dict:
     """
     Smallest number of windows of `length` hours (single length) with which the queue is empty at midnight on every day: the
     constraints of model A (service hours included) without the weekly budget (optional daily budget) and without drain. It is the smallest weekly budget
@@ -359,7 +344,7 @@ def min_windows_to_clear(arrivals: pd.DataFrame, server_registry: dict, length: 
     if the time limit ends without any solution.
     """
     S = _setup(arrivals, server_registry, [length], None, None if day_budget is None else {float(length): day_budget},
-               fixed_server, same_windows, service_hours=service_hours)
+               same_windows, service_hours=service_hours)
     m, _ = _build_model(S)
     m.obj = pyo.Objective(expr=pyo.quicksum(m.y[i] for i in S.idx), sense=pyo.minimize)
     tc, bound = _solve(m, time_limit, 0.0, verbose)

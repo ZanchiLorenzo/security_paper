@@ -200,29 +200,6 @@ def sort_labels_by_priority(server_registry: dict[str, dict]) -> list[str]:
         raise ValueError("server labels in the registry must be unique.")
     return labels
 
-_FIXED_KEYS = {"label", "processing_rate", "processing_unit", "start_time", "end_time"}
-
-def _hhmm(x) -> pd.Timedelta:
-    """'HH:MM' (or 'HH:MM:SS'; '24:00' = midnight) -> time since midnight."""
-    x = str(x)
-    return pd.Timedelta(x if x.count(":") == 2 else f"{x}:00")
-
-def _fixed_lane(fixed_server: dict, dt: float, taken: set):
-    """fixed_server -> (label, pax per slot, start, end). The fixed lane is not in the registry."""
-    bad = set(fixed_server) ^ _FIXED_KEYS
-    if bad:
-        raise ValueError(f"fixed_server needs exactly the keys {sorted(_FIXED_KEYS)}; wrong or missing: {sorted(bad)}")
-    label = str(fixed_server["label"])
-    if label in taken:
-        raise ValueError(f"fixed_server label {label!r} is also in server_registry")
-    rate, unit = float(fixed_server["processing_rate"]), float(fixed_server["processing_unit"])
-    if rate <= 0 or unit <= 0:
-        raise ValueError("fixed_server: processing_rate and processing_unit must be > 0")
-    lo, hi = _hhmm(fixed_server["start_time"]), _hhmm(fixed_server["end_time"])
-    if not lo < hi:
-        raise ValueError(f"fixed_server: start_time {fixed_server['start_time']} must be before end_time {fixed_server['end_time']}")
-    return label, rate * dt / unit, lo, hi
-
 # parsing server schedule and intervals
 
 def server_schedule_to_json(server_schedule: dict[str, list[tuple[dt.datetime, dt.datetime]]]) -> dict[str, list[dict]]:

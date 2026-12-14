@@ -426,30 +426,6 @@ def build_processing_params_by_server(
 
     return processing_params_by_server
 
-def add_fixed_server(server_registry: dict, fixed_server: Optional[dict], **dist_kwargs) -> dict:
-    """
-    Registry for the simulator: the (already built) registry of the lanes to optimise plus the fixed lane.
-
-    The fixed lane is kept out of the registry of the planners (MILP, pipeline, SA), but its schedule contains its label, so the
-    simulator needs it. It is built with the same builder, from the same keys as fixed_server (processing_rate pax every
-    processing_unit minutes), with the highest priority (0).
-    fixed_server : dict of solve_weekly_milp or None (the registry is returned as it is)
-    dist_kwargs  : the arguments given to build_processing_params_by_server for the registry (default_dist, default_shape,
-                   default_shift), so that the fixed lane has the same kind of service time
-    Use it only for the simulation: the result must not be passed to the planners, where the fixed lane would be a lane to optimise.
-    """
-    if not isinstance(fixed_server, dict) or not fixed_server:
-        return server_registry
-    label = str(fixed_server["label"])
-    if label in {str(s["label"]) for s in server_registry.values()}:
-        raise ValueError(f"fixed_server label {label!r} is already in the registry")
-    keys = list(server_registry)
-    key = max(keys) + 1 if all(isinstance(k, int) for k in keys) else label
-    entry = {"label": label, "processing_rate": fixed_server["processing_rate"],
-             "processing_unit": fixed_server["processing_unit"], "priority": 0}
-    built = build_processing_params_by_server({key: entry}, **dist_kwargs)[key]
-    return {key: built, **server_registry}
-
 # flight demand preprocessing
 
 def _falls_back_to_unk(arrival_model: dict, car, month, time_band, apt) -> bool:

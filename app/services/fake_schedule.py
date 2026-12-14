@@ -8,14 +8,18 @@ PROFILES = {
     "evening": [(7.0, 1.2, 0.30), (12.5, 1.4, 0.35), (18.0, 1.8, 0.35)],
     "late":    [(8.0, 1.3, 0.35), (14.0, 1.4, 0.35), (19.0, 1.8, 0.30)],
 }
-BACKGROUND = 0.25             # share of the flights spread uniformly 06:00-22:00: no empty hours between the peaks
+BACKGROUND = 0.25             # default share of the flights spread uniformly 06:00-22:00: no empty hours between the peaks
 PEAK_JITTER_H = 0.3
 FIRST_H, LAST_H = 5, 22
 
 CATALOG_COLS = ["car", "apt", "ac", "seats", "flight_type"]
 
-def _departure_minutes(profile, n: int, rng) -> np.ndarray:
-    """n departure times (minutes from midnight, multiples of 5) drawn from the profile."""
+def _departure_minutes(profile, n: int, rng, background: float = BACKGROUND) -> np.ndarray:
+    """
+    n departure times (minutes from midnight, multiples of 5) drawn from the profile. background = share of the flights
+    spread evenly over 06:00-22:00 instead of in the peaks (one flight in each of equal sub-intervals, so that a flat day is
+    really flat and not a random uniform with its own clusters): 0 = only peaks, 1 = flat day.
+    """
     if profile is None:
         hours = rng.uniform(6.0, 22.0, n)
     else:
@@ -30,8 +34,9 @@ def _departure_minutes(profile, n: int, rng) -> np.ndarray:
         comp = rng.permutation(np.repeat(np.arange(len(profile)), cnt))
         mean = mean + rng.normal(0, PEAK_JITTER_H, len(mean))      # the peaks of this day
         hours = rng.normal(mean[comp], sd[comp])
-        n_bg = int(round(BACKGROUND * n))
-        hours[rng.permutation(n)[:n_bg]] = rng.uniform(6.0, 22.0, n_bg)
+        n_bg = int(round(background * n))
+        if n_bg:                                              # evenly spread: one flight in each of n_bg equal sub-intervals
+            hours[rng.permutation(n)[:n_bg]] = 6.0 + 16.0 * (rng.permutation(n_bg) + rng.uniform(0, 1, n_bg)) / n_bg
     hours = np.clip(hours, FIRST_H, LAST_H)
     return (np.round(hours * 60 / 5) * 5).astype(int)
 
@@ -47,7 +52,8 @@ def _day_counts(total: int, weights, variation: float, rng) -> np.ndarray:
     return cnt
 
 def make_fake_schedule(n_weeks: int = 5, start: str = "2026-06-01", flights_per_day=42, day_variation: float = 0.2,
-                       catalog: pd.DataFrame = None, profiles: dict = PROFILES, seed: int = 0, pax_col: str = "pax_standard") -> pd.DataFrame:
+                       catalog: pd.DataFrame = None, profiles: dict = PROFILES, seed: int = 0, pax_col: str = "pax_standard",
+                       background=BACKGROUND) -> pd.DataFrame:
     """
     n_weeks weeks from `start` (a Monday; 2026-06-01 is one), only departures (dir = "out").
     The weeks have the same flights, hence the same weekly pax (the demand total the budgets are compared to); what changes is
@@ -62,6 +68,9 @@ def make_fake_schedule(n_weeks: int = 5, start: str = "2026-06-01", flights_per_
     catalog         : DataFrame with car, apt, ac, seats, flight_type (e.g. the real schedule_std: its "out" flights are used); the flights
                       take these combinations, so that the arrival model sees values it knows.
     profiles        : {name: profile} instead of PROFILES; week w uses the profile number w modulo their count.
+    background      : share of the flights of a day spread uniformly 06:00-22:00 instead of in the peaks (0 = only peaks,
+                      1 = flat day). A number: the same on every day (the default 0.25 gives the schedules made so far). A pair
+                      (lo, hi): every day draws its own share in U(lo, hi), so the horizon mixes peaked and flat days.
     Returns a DataFrame with the columns of schedule_std plus `pax_col` (float).
     """
     start = pd.Timestamp(start).normalize()
@@ -70,6 +79,8 @@ def make_fake_schedule(n_weeks: int = 5, start: str = "2026-06-01", flights_per_
     per_day = [flights_per_day] * 7 if np.isscalar(flights_per_day) else list(flights_per_day)
     if len(per_day) != 7:
         raise ValueError("flights_per_day must be an int or 7 values (Monday first)")
+    if not np.isscalar(background) and not (len(background) == 2 and 0 <= background[0] <= background[1] <= 1):
+        raise ValueError("background must be a number in [0, 1] or a pair (lo, hi) with 0 <= lo <= hi <= 1")
     if catalog is None or not isinstance(catalog, pd.DataFrame):
         raise ValueError("catalog must be a DataFrame")
 
@@ -100,7 +111,12 @@ def make_fake_schedule(n_weeks: int = 5, start: str = "2026-06-01", flights_per_
         for d in range(7):
             day = start + pd.Timedelta(days=7 * w + d)
             flights = pool.iloc[order[edges[d]:edges[d + 1]]].reset_index(drop=True)
-            minutes = _departure_minutes(profile, len(flights), np.random.default_rng([seed, w, d]))
+            if np.isscalar(background):
+                bg = float(background)
+            else:                                             # own stream: the draws of the peaks do not change
+                lo, hi = background
+                bg = float(np.random.default_rng([seed, w, d, 1]).uniform(lo, hi))
+            minutes = _departure_minutes(profile, len(flights), np.random.default_rng([seed, w, d]), bg)
             flights["date"] = day
             flights["schh"], flights["schm"] = minutes // 60, minutes % 60
             parts.append(flights)

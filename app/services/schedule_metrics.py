@@ -4,11 +4,11 @@ Metrics of a ScheduleResult (results.py), the same for the pipeline, the weekly 
     coverage_metrics(res, day=None)          coverage and excess capacity [%], of one day or of the whole horizon
     fluid_curves(res, day, drain_rate)       df_curves of one day with the drain and the fluid queue, for plot_day
     demand_grids(res, day)                   layer grid and inherited grid of one day, for plot_day
+    peak_ratio(arrivals, bin_minutes)        how peaked the arrivals of one day are: busiest hour / average hour
     day_table(res, drain_rate)               one row per day with the metrics above: the input of pooled
     pooled(g)                                the same metrics over all the days of a day table
 
     budget_coverage_ratio(arrivals, ...)     before any solver: can the window budget cover the demand?
-                                             (kind: backlog [default], total, slot)
 
 The fluid queue is that of fluid_approx: drain_rate = pax per hour served once the last lane closes; None = the lanes of the
 last open slot keep working until the queue is empty.
@@ -20,13 +20,13 @@ import pandas as pd
 
 from app.services.coverage_dp import effective_grid
 from app.services.fluid_approx import fluid_diagnostics, fluid_stats
-from app.services.results import ScheduleResult, slots_between, service_gaps
-from app.services.utils import _fixed_lane, get_processing_rate_by_label, mean_processing_rate
+from app.services.results import ScheduleResult, service_gaps, service_slots
+from app.services.utils import get_processing_rate_by_label, mean_processing_rate
 
 # -- one result
 def coverage_metrics(res: ScheduleResult, day=None) -> dict:
     """
-    Slot by slot, a = arrivals and c = capacity of the open lanes (fixed lane included), over one day or all the days:
+    Slot by slot, a = arrivals and c = capacity of the open lanes, over one day or all the days:
         coverage        (%) = 100 * sum min(a, c) / sum a        share of the arriving pax that fits in the capacity
         excess_capacity (%) = 100 * sum max(c - a, 0) / sum c    share of the planned capacity left unused
     """
@@ -51,41 +51,65 @@ def fluid_curves(res: ScheduleResult, day, drain_rate: Optional[float] = None, r
     drain = diag["capacity"].to_numpy()[:T] - cap
     return c.assign(drain=np.where(np.abs(drain) > 1e-9, drain, 0.0), queue_end=diag["queue_end"].to_numpy()[:T])
 
-def demand_grids(res: ScheduleResult, day) -> tuple:
+def demand_grids(res: ScheduleResult, day, mean_rate: Optional[float] = None) -> tuple:
     """
     Layer grid and inherited grid of one day for plot_day (demand_grid=, demand_grid_eff=, labels=), the same for every method:
-        row r = lane res.labels[r] (priority order, the fixed lane first)
+        row r = lane res.labels[r] (priority order)
         demand_grid[r, t] = clip(a_t / mu - r, 0, 1), mu = mean rate of the lanes [pax per slot]
         demand_grid_eff   what each row sees after inheriting what the rows below left uncovered (coverage_dp.effective_grid),
                           with the lanes the schedule opens
-    The grids on which the pipeline optimised (fixed lane taken out first) are in res.extras.
+
+    mean_rate: pax per slot of an average lane, as in the planner (utils.mean_processing_rate * bin_minutes / 60); None = plain mean of the lanes to optimise.
+    The grids on which the pipeline optimised are in res.extras.
     Returns (demand_grid, demand_grid_eff, labels).
     """
     c = res.df_curves[day]
     labels = list(res.labels)
-    mu = float(np.mean(list(res.rates.values())))
+    mu = mean_rate if mean_rate is not None else float(np.mean(list(res.rates.values())))
     a = c["demand"].to_numpy(float)
     grid = np.clip(a[None, :] / mu - np.arange(len(labels))[:, None], 0.0, 1.0)
     is_open = [c["servers"].map(lambda servers, lab=lab: lab in servers).to_numpy() for lab in labels]
     return grid, effective_grid(grid, is_open), labels
 
+def peak_ratio(arrivals, bin_minutes: float, window_min: float = 60.0, trim: float = 0.01) -> float:
+    """
+    How peaked the arrivals of one day are: busiest hour / average hour.
+        peak_ratio = max over t of (arrivals in the window_min minutes from t) / (average arrivals in window_min minutes
+                     over the operating day)
+    The operating day goes from the slot where the cumulative arrivals reach `trim` to the slot where they reach 1 - trim
+    (the first and last pax of the long tails do not stretch it). 1 = perfectly flat day; 2 = the busiest hour has twice the
+    pax of an average hour. nan if nobody arrives.
+    arrivals: pax per slot of one day (e.g. the column "demand" of df_curves).
+    """
+    a = np.asarray(arrivals, dtype=np.float64)
+    if a.sum() <= 0:
+        return float("nan")
+    w = max(1, int(round(window_min / bin_minutes)))
+    cum = np.cumsum(a) / a.sum()
+    lo, hi = int(np.searchsorted(cum, trim)), int(np.searchsorted(cum, 1.0 - trim)) + 1
+    day = a[lo:hi]
+    hours = max(len(day), w) / w                                       # length of the operating day in windows
+    busiest = np.convolve(a, np.ones(w), mode="valid").max() if len(a) >= w else a.sum()
+    return float(busiest / (day.sum() / hours))
+
 def day_table(res: ScheduleResult, drain_rate: Optional[float] = None, refine: int = 15, service_hours: Optional[tuple] = None) -> pd.DataFrame:
     """
     One row per day, the input of pooled (the simulator cell adds its sim_* columns, one row per day):
         date, method, schedule
-        windows, lane_hours            windows opened and their lane-hours (fixed lane left out: what the budgets pay for)
+        windows, lane_hours            windows opened and their lane-hours
         pax, capacity                  expected arrivals and capacity of the open lanes [pax]
+        peak_ratio                     busiest hour / average hour of the arrivals of the day (1 = flat, see peak_ratio)
         coverage, excess_capacity      coverage_metrics of the day [%]
         fluid_total, fluid_mean, fluid_p50, fluid_p95, fluid_drain_pax, fluid_drain_slots, fluid_idle_total
                                        fluid_metrics of the day
         solve_s, gap                   of the run, the same on every row
+        service_gaps                   required slots of the service hours with no lane open (0 without service_hours)
     """
-    free = res.windows[~res.windows["fixed"]]
     rows = []
 
     gaps = service_gaps(res, service_hours) if service_hours is not None else {}
     for day, c in res.df_curves.items():
-        w = free[free["day"] == day]
+        w = res.windows[res.windows["day"] == day]
 
         c = res.df_curves[day]
         fluid = fluid_stats(c["demand"].to_numpy(float), c["processing"].to_numpy(float), res.bin_minutes, refine, drain_rate,
@@ -94,6 +118,7 @@ def day_table(res: ScheduleResult, drain_rate: Optional[float] = None, refine: i
         rows.append(dict(date=day, method=res.method, schedule=res.schedules[day],
                          windows=len(w), lane_hours=float(w["length_h"].sum()),
                          pax=float(c["demand"].sum()), capacity=float(c["processing"].sum()),
+                         peak_ratio=peak_ratio(c["demand"].to_numpy(float), res.bin_minutes),
                          **coverage_metrics(res, day), **{f"fluid_{k}": v for k, v in fluid.items()},
                          solve_s=res.info["solve_seconds"], gap=res.info["gap"], service_gaps=gaps.get(day, 0)))
     return pd.DataFrame(rows)
@@ -107,6 +132,7 @@ def pooled(g: pd.DataFrame) -> pd.Series:
                         *_mean, *_p50, *_p95 by the pax of each day (for sim_*, the simulated pax = total / mean).
                         The pooled percentiles are averages of the daily ones, not percentiles of all the waits
         worst day       *_mean_worst, *_p95_worst: the largest daily mean wait and daily p95 (a bad day the mean hides)
+        peak_ratio      mean of the days weighted by their pax, and peak_ratio_max = the most peaked day
         taken once      method, budget_ratio, solve_s, gap (values of the run)
     """
     out = dict(date_start=g["date"].min(), date_end=g["date"].max(), n_days=g["date"].nunique(),
@@ -115,6 +141,9 @@ def pooled(g: pd.DataFrame) -> pd.Series:
     out.update({k: g[k].sum() for k in ("windows", "lane_hours", "pax", "capacity", "service_gaps") if k in g})
     out["coverage"] = np.average(g["coverage"], weights=g["pax"])
     out["excess_capacity"] = np.average(g["excess_capacity"], weights=g["capacity"])
+    if "peak_ratio" in g:
+        out["peak_ratio"] = np.average(g["peak_ratio"], weights=g["pax"])
+        out["peak_ratio_max"] = g["peak_ratio"].max()
     for src in ("fluid", "sim"):
         if f"{src}_total" not in g:                                      # no simulator
             continue
@@ -134,56 +163,37 @@ def pooled(g: pd.DataFrame) -> pd.Series:
     return pd.Series({k: round(v, 3) if isinstance(v, float) else v for k, v in out.items()})
 
 # -- before any solver
-def budget_coverage_ratio(arrivals: pd.DataFrame, server_registry: dict, lengths, length_total: Optional[dict] = None,
-                          length_per_day: Optional[dict] = None, fixed_server: Optional[dict] = None,
-                          kind: str = "backlog") -> float:
-    """
-    Can the window budget serve the demand? Only arrivals and budgets: computed before any model.
-
-        numerator = capacity of the budget = sum over lengths l of (windows of length l) * l [h] * mean rate [pax/h]
-
-    kind="backlog": ratio = capacity of the budget / backlog
-        backlog = sum over days of the fluid queue that the fixed lane alone leaves at midnight
-                = max over s of sum_{t >= s} (a_t - c_t), at least 0  (c_t = capacity of the fixed lane)
-        the work that the windows must do for the queue to be empty at midnight.
-        Without a fixed lane the backlog is the total demand.
-    kind="total": ratio = (capacity of the budget + capacity of the fixed lane) / total demand
-        the fixed lane counts with all its hours, also those without demand: too optimistic
-
-    Number of windows of length l = the smaller of the weekly budget length_total[l] and
-    N * length_per_day[l] (N = days of `arrivals`)
-    Mean rate: utils.mean_processing_rate of the registry, the rate the planner uses for its layers.
-    fixed_server: dict as in solve_weekly_milp, separate from the registry; on the slot grid as in every model
-    (results.slots_between).
-    """
-    if kind not in ("backlog", "total", "slot"):
-        raise ValueError("kind must be 'backlog', 'total' or 'slot'")
+def budget_coverage_ratio(arrivals, server_registry, lengths, length_total=None, length_per_day=None,
+                          service_hours=None) -> float:
+    """beta of the paper: (mean rate * min{sum l*Bbar_l, N*M*T} slots) / total demand."""
     a = arrivals.to_numpy(float)
     N = a.shape[0]
+    pax = float(a.sum())
+    if pax <= 0:
+        return float("inf")
     tod = pd.TimedeltaIndex(arrivals.columns)
     dt = float((tod[1] - tod[0]) / pd.Timedelta(minutes=1))
-
+    first = int(np.flatnonzero(a.sum(axis=0) > 0)[0])
+    req = [t for v in service_slots(service_hours, list(arrivals.index), tod).values() for t in v]
+    if req:
+        first = min(first, min(req))
+    T = len(tod) - first                                           # slots of the model
     rates, _ = get_processing_rate_by_label(server_registry, dt)
-    labels = {str(k) for k in rates}
-    if not labels:
+    M = len(rates)
+    if M == 0:
         raise ValueError("server_registry has no lane to optimise")
-    fixed_cap = np.zeros(len(tod))                                                 # pax per slot of the fixed lane
-    if fixed_server is not None:
-        _, mu_f, lo, hi = _fixed_lane(fixed_server, dt, labels)
-        s, length = slots_between(tod, lo, hi)
-        fixed_cap[s:s + length] = mu_f
-
     wb = {float(h): v for h, v in (length_total or {}).items()}
     db = {float(h): v for h, v in (length_per_day or {}).items()}
-    hours = 0.0
+    lane_slots = 0.0
     for h in sorted({float(x) for x in lengths}):
-        caps = ([wb[h]] if wb.get(h) is not None else []) + ([N * db[h]] if db.get(h) is not None else [])
-        hours += (min(caps) if caps else float("inf")) * h
-    budget_pax = hours * mean_processing_rate(server_registry)
-
-    if kind == "total":
-        num, den = budget_pax + N * float(fixed_cap.sum()), float(a.sum())
-    else:                                                                          # tail sums: queue at midnight, fixed lane only
-        tails = np.cumsum((a - fixed_cap[None, :])[:, ::-1], axis=1)
-        num, den = budget_pax, float(np.clip(tails.max(axis=1), 0.0, None).sum())
-    return num / den if den > 0 else float("inf")
+        ell = int(round(h * 60.0 / dt))
+        if ell > T:                                                # cannot be opened
+            continue
+        caps = [N * M * (T // ell)]
+        if wb.get(h) is not None:
+            caps.append(wb[h])
+        if db.get(h) is not None:
+            caps.append(N * db[h])
+        lane_slots += min(caps) * ell
+    lane_slots = min(lane_slots, N * M * T)
+    return lane_slots * dt / 60.0 * mean_processing_rate(server_registry) / pax
