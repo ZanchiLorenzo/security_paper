@@ -306,7 +306,6 @@ def _build_model(S: _Setup):
     wait_area = pyo.quicksum(S.dt * 0.5 * ((m.Q[n, t - 1] if t > 0 else 0.0) + m.Q[n, t]) for n in range(N) for t in range(TE))
     return m, wait_area
 
-# model: minimum waiting time
 def solve_weekly_milp(arrivals: pd.DataFrame, server_registry: dict,
                       lengths, length_total: Optional[dict] = None, length_per_day: Optional[dict] = None,
                       window_cost: float = 1e-6, time_limit: Optional[float] = None, mip_gap: float = 0.0,
@@ -329,7 +328,6 @@ def solve_weekly_milp(arrivals: pd.DataFrame, server_registry: dict,
     tc, bound = _solve(m, time_limit, mip_gap, verbose)
     return _result(m, S, tc, bound, wait_area=float(pyo.value(wait_area)), t0=t0)
 
-# minimum weekly budget with which model A is feasible
 def min_windows_to_clear(arrivals: pd.DataFrame, server_registry: dict, length: float, day_budget: Optional[int] = None,
                          time_limit: Optional[float] = None, verbose: bool = False, same_windows=None,
                          service_hours=None) -> dict:

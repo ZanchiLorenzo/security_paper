@@ -112,18 +112,18 @@ def plot_day(server_schedule,
         handles = [Patch(color=col["covered"], label="demand covered"), Patch(color=col["idle"], label="idle capacity"),
                    Patch(color=col["uncovered"], label="demand uncovered")]
         if D_ref is not None:
-            handles.append(Line2D([0], [0], color="black", lw=0.8, label="original layer demand"))
+            handles.append(Line2D([0], [0], color="black", lw=1, label="original layer demand"))
         ax.legend(handles=handles, loc="upper right", fontsize=6.5, handlelength=1.2, borderpad=0.4, labelspacing=0.3)
  
     # ---- panel 2: demand and processing (pax per slot)
     dem, proc = curves["demand"].to_numpy(float), curves["processing"].to_numpy(float)
     within = np.minimum(dem, proc)
     pct = within.sum() / dem.sum() if dem.sum() > 0 else float("nan")
-    ax2.stairs(within, x_edges, baseline=0, fill=True, color="royalblue", alpha=0.35, linewidth=0,
-               label=f"demand within capacity ({pct:.1%})")
     ax2.stairs(dem, x_edges, label="arrivals", color="royalblue", linewidth=1.5)
-    ax2.stairs(proc, x_edges, label="capacity (scheduled servers)", color="tab:green", linewidth=1.5)
-    ax2.set_ylabel(f"passengers / {bm:g} min"); ax2.legend(fontsize=6.5, loc="upper right", handlelength=1.2, borderpad=0.4, labelspacing=0.3)
+    ax2.stairs(proc, x_edges, label="capacity", color="tab:green", linewidth=1.5)
+    ax2.stairs(within, x_edges, baseline=0, fill=True, color="royalblue", alpha=0.35, linewidth=0,
+            label=f"demand within capacity")
+    ax2.set_ylabel(f"pax / {bm:g} min"); ax2.legend(fontsize=6.5, loc="upper right", handlelength=1.2, borderpad=0.4, labelspacing=0.3)
  
     # ---- panel 3: queue (left axis) and processing rate (right axis), rate in pax per slot of the curves (bm minutes)
     ax3b = ax3.twinx()
@@ -141,10 +141,10 @@ def plot_day(server_schedule,
         stat = "median" if "queue_length_median" in tl else "mean"
         if "queue_length_p5" in tl and "queue_length_p95" in tl:
             ax3.fill_between(tb, tl["queue_length_p5"], tl["queue_length_p95"], step="post", color="tab:red", alpha=0.12, linewidth=0)
-        l1, = ax3.step(tb, tl[pick("queue_length")], where="post", color="tab:red", linewidth=1.5, label=f"queue sim ({stat}, p5&p95)")
+        l1, = ax3.step(tb, tl[pick("queue_length")], where="post", color="tab:red", linewidth=1.5, label=f"queue sim")
         handles.append(l1)
         if has_q:
-            l1b, = ax3.step(x_edges[:-1], fl_q, where="post", color="black", linewidth=1.1, linestyle="--", label="queue fluid")
+            l1b, = ax3.step(x_edges[:-1], fl_q, where="post", color="black", linewidth=1.1, linestyle="-", label="queue fluid")
             handles.append(l1b)
         p_col = pick("processing_rate")
         if p_col in tl:
@@ -152,7 +152,7 @@ def plot_day(server_schedule,
                 ax3b.fill_between(tb, k * tl["processing_rate_p5"], k * tl["processing_rate_p95"], step="post",
                                   color="tab:green", alpha=0.2, linewidth=0)
             l2, = ax3b.step(tb, k * tl[p_col], where="post", color="tab:green", linewidth=1.5,
-                            label=f"processing rate sim ({stat}, p5&p95)")
+                            label=f"processing rate sim")
             handles.append(l2)
         if "theoretical_processing_rate" in tl:
             l3, = ax3b.step(tb, k * tl["theoretical_processing_rate"], where="post", color="tab:green", linewidth=1,
@@ -353,7 +353,7 @@ def plot_blocks(D, blocks, labels, time_values, theta, bin_minutes,
     handles = [Patch(color=GREY, label="demand covered"), Patch(color=RED, label="idle capacity"),
                Patch(color=ORANGE, label="demand uncovered")]
     if D_ref is not None:
-        handles.append(Line2D([0], [0], color="black", lw=0.8, label="original layer demand"))
+        handles.append(Line2D([0], [0], color="black", lw=1, label="original layer demand"))
     ax.legend(handles=handles, loc="upper right", fontsize=6.5, handlelength=1.2, borderpad=0.4, labelspacing=0.3)
 
     if ax2 is not None:

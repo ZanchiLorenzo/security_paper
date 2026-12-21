@@ -1,4 +1,5 @@
 import math
+import zlib
 import numpy as np
 import torch
 import torch.nn as nn
@@ -47,14 +48,25 @@ def _encode(model: dict, col: str, value) -> int:
     lookup = model["code_lookup"][col]
     return lookup.get(value, lookup["UNK"])
 
+SAMPLER_SEED = 12345     # base seed of the sampling of the flow: the same flights always get the same samplers
+
+
+def _key_seed(*key) -> int:
+    """Seed of one combination of categories, stable across processes and calls (unlike hash(), which is randomized)."""
+    return (zlib.crc32(repr(key).encode()) + SAMPLER_SEED) % 2**31
+
+
 def _sample_advance(model: dict, car, month, time_band, apt, n_samples: int = 20_000) -> np.ndarray:
+    """n_samples advances [min] drawn from the flow for these categories. Deterministic: the torch generator is seeded
+    with a seed of the categories, inside fork_rng so the global random state of torch is not changed."""
     codes = [
         _encode(model, col, val)
         for col, val in zip(model["cat_cols"], [car, month, time_band, apt])
     ]
     cats = torch.tensor([codes] * n_samples, dtype=torch.long)
 
-    with torch.no_grad():
+    with torch.no_grad(), torch.random.fork_rng(devices=[]):
+        torch.manual_seed(_key_seed(car, month, time_band, apt))
         context = model["embedder"](cats)
         z = model["flow"](context).sample()
 

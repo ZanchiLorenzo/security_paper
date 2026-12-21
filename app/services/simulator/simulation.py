@@ -58,9 +58,7 @@ class QueueSimulationSinglequeue:
     def __init__(self, all_pax, intervals, server_registry, start_dt, seed, drain_rate=None):
         self.all_pax = sorted(all_pax, key=lambda x: x.arrival_min)
         self.intervals = sorted(intervals, key=lambda interval: interval.start)
-        self.server_registry = server_registry
         self.start_dt = start_dt
-        self.seed = seed
  
         self.rng = np.random.default_rng(seed)
  

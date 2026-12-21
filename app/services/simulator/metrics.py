@@ -334,6 +334,8 @@ def build_empty_simulation_result(seed, intervals, timebin) -> dict:
         "capacity",
         "theoretical_processing_rate",
         "utilization_avg_pct",
+        "service_rate",
+        "expected_qtime_min",
     ]
 
     for col in cols_zero:
@@ -348,17 +350,9 @@ def build_empty_simulation_result(seed, intervals, timebin) -> dict:
 
     df_timeline["seed"] = seed
 
-    kpis = _empty_kpis()
-    kpis = dataclasses.replace(
-        kpis,
-        seed=seed,
-    )
-
     return {
         "df_timeline": df_timeline,
-        "kpis": kpis,
         "df_pax": pd.DataFrame(),
-        "df_queue_cdf": pd.DataFrame(),
     }
 
 def wait_metrics(df_pax: pd.DataFrame, intervals: list = None, slot_minutes: float = 15.0, over_min: int = 20) -> dict:
