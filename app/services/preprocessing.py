@@ -7,8 +7,8 @@ from typing import Any, Union, Optional
 import os
 from app.services.utils import parse_schedule_time, assign_profile
 from app.services.entities import Flight
-from app.services.arrival_flow import get_arrival_sampler, load_arrival_flow
-from app.services.samplers import expected_arrivals
+from app.services.arrival_processing.arrival_flow import get_arrival_sampler, load_arrival_flow
+from app.services.arrival_processing.samplers import expected_arrivals
 
 import logging
 logger = logging.getLogger(__name__)
@@ -147,7 +147,9 @@ def get_flights(
         return empty
 
     arrivals = expected_arrivals(flight_demand)
-    return arrivals, flight_demand
+    arrivals_day = arrivals_by_day(arrivals)
+
+    return arrivals_day, flight_demand
 
 def predict_pax(df: pd.DataFrame, path: str) -> pd.DataFrame:
 
@@ -280,6 +282,19 @@ def predict_pax(df: pd.DataFrame, path: str) -> pd.DataFrame:
 
     return df
 
+def arrivals_by_day(arrivals: pd.Series) -> pd.DataFrame:
+    """
+    Expected pax per slot over several days (Series with a regular DatetimeIndex, e.g. what preprocessing.get_flights returns)
+    -> DataFrame days x slots on a full-day grid: index = day, columns = slot start as time of day (TimedeltaIndex),
+    missing slots = 0.
+    """
+    step = arrivals.index[1] - arrivals.index[0]
+    day = arrivals.index.normalize()
+    df = pd.DataFrame({"day": day, "tod": arrivals.index - day, "pax": arrivals.to_numpy(float)})
+    out = df.pivot_table(index="day", columns="tod", values="pax", aggfunc="sum")
+    slots = pd.to_timedelta(np.arange(int(pd.Timedelta(days=1) / step)) * (step / pd.Timedelta(minutes=1)), unit="min")
+    return out.reindex(columns=slots).fillna(0.0)
+
 # registry preprocessing
 
 def _validate_processing_params(server_label: str, params: dict) -> None:
@@ -334,6 +349,8 @@ def build_processing_params_by_server(
 
         processing_rate
         processing_unit (in minutes)
+
+    Optional "staff": staff on duty needed to open the server (rostering model), a positive integer, 1 if missing.
     """
 
     if not isinstance(registry, dict) or not registry:
@@ -367,8 +384,14 @@ def build_processing_params_by_server(
         if priority < 0:
             raise ValueError(f"Priority for server {label} must be non-negative.")
 
+        # validate staff per lane (rostering model): staff on duty needed to open the server
+        staff = server.get("staff", 1)
+        if isinstance(staff, bool) or not float(staff).is_integer() or int(staff) < 1:
+            raise ValueError(f"staff for server {label} must be a positive integer.")
+
         params = server.copy()
         params["priority"] = priority
+        params["staff"] = int(staff)
 
         dist_name = params.get("dist")
 

@@ -1,15 +1,17 @@
 """
-Result of every scheduler: the DP-MILP-DP pipeline (security_class.SecurityPlanner.run), the integrated weekly MILP
-(milp.solve_weekly_milp) and the simulated annealing (simulated_annealing.simulated_annealing). All of them return a
-ScheduleResult made by build_result, so fields and columns are the same whatever the method. The metrics of a result
-(coverage, fluid queue, curves and grids for the plots, table of days) are in schedule_metrics.
+Result of every solution method (planning.methods: queue minimization and coverage maximization; planning.annealing) on
+either planning model (planning.models: sizing and rostering). All of them return a ScheduleResult made by build_result, so
+fields and columns are the same whatever the model and the method. The metrics of a result (coverage, fluid queue, curves
+and grids for the plots, table of days) are in schedule_metrics.
 
-A method only produces its windows, (day, lane, start slot, length in slots); build_result derives the rest from them and
-from the arrivals.
+A method only produces the opening windows of the lanes, (day, lane, start slot, length in slots); build_result derives the
+rest from them and from the arrivals. In the sizing model the windows are those of the model; in the rostering model they
+are the intervals in which each lane is open, derived from the open lanes of every slot.
 
-    method       "pipeline", "milp", "annealing"
-    windows      DataFrame, one row per window
-                 slots on the day grid of the arrivals (security_class.arrivals_by_day: slot 0 = midnight)
+    method       "queue", "coverage", "annealing" (older results: "pipeline", "milp", "milp_cov")
+    model        "sizing" or "rostering"
+    windows      DataFrame, one row per window (rostering: per opening interval of a lane)
+                 slots on the day grid of the arrivals
     schedules    {day: {lane: [(start, end), ...]}}, every lane of `labels`, empty list if never open
                  (the format of utils.server_schedule_to_intervals and of the simulator)
     df_curves    {day: DataFrame} on the day grid: time, demand (pax per slot), processing (pax per slot the open lanes can
@@ -17,11 +19,13 @@ from the arrivals.
                  is computed by schedule_metrics.fluid_curves
     labels       lane labels in priority order
     rates        {lane: pax per slot}, same order as labels
-    lengths      allowed window lengths [h]
+    lengths      allowed window lengths [h] (rostering: the durations of the shifts)
     bin_minutes  slot length [min]
     info         what the method reports about its own run. Always: status, solve_seconds, gap (nan if it does not apply);
                  then the keys of the method (see its docstring)
-    extras       objects of one method only (pipeline: demand grids and allocation)
+    extras       objects of one method only; planning methods: "counts" = (days, columns) decisions of the model
+    shifts       rostering only: DataFrame, one row per (day, shift) worked: day, shift, start, end, breaks ([(start,
+                 end)] of the breaks), paid_h, full_time, staff (number of staff on that shift); None for sizing
 """
 import dataclasses
 import datetime as dt
@@ -45,6 +49,8 @@ class ScheduleResult:
     bin_minutes: float
     info: dict
     extras: dict = dataclasses.field(default_factory=dict)
+    model: str = "sizing"
+    shifts: Optional[pd.DataFrame] = None
 
     @property
     def days(self) -> list:
@@ -130,17 +136,20 @@ def service_gaps(res: "ScheduleResult", service_hours) -> dict:
 
 def build_result(method: str, arrivals: pd.DataFrame, rates: dict, windows: Iterable, lengths,
                  info: Optional[dict] = None, extras: Optional[dict] = None,
-                 days: Optional[list] = None) -> ScheduleResult:
+                 days: Optional[list] = None, model: str = "sizing",
+                 shifts: Optional[pd.DataFrame] = None) -> ScheduleResult:
     """
     The only constructor of ScheduleResult.
 
-    arrivals    DataFrame days x slots on the day grid (security_class.arrivals_by_day)
+    arrivals    DataFrame days x slots on the day grid
     rates       {lane: pax per slot}, priority order
     windows     iterable of (day, lane, start_slot, length_slots), slots on the day grid
     lengths     allowed window lengths [h]
     info        additional information about the result
     extras      additional data about the result
     days        days of the result, in order (default: every day of the arrivals)
+    model       "sizing" or "rostering"
+    shifts      rostering only: the shifts worked (see the module docstring)
     Checks that every window lies inside the day grid and that the windows of a lane do not overlap.
     """
     tod = pd.TimedeltaIndex(arrivals.columns)
@@ -191,4 +200,4 @@ def build_result(method: str, arrivals: pd.DataFrame, rates: dict, windows: Iter
     info = {"status": "ok", "solve_seconds": float("nan"), "gap": float("nan"), **(info or {})}
     return ScheduleResult(method=method, windows=win, schedules=schedules, df_curves=curves, labels=labels, rates=rates,
                           lengths=tuple(sorted(float(h) for h in lengths)), bin_minutes=bin_minutes,
-                          info=info, extras=dict(extras or {}))
+                          info=info, extras=dict(extras or {}), model=model, shifts=shifts)

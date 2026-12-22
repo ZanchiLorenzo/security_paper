@@ -161,17 +161,32 @@ def _mean_processing_time(params: dict, label: str) -> float:
         raise ValueError(f"Mean processing time for server {label} must be positive.")
     return float(t)
 
-def mean_processing_rate(server_registry: dict[str, dict]) -> float:
+def _priority_weights(server_registry: dict[str, dict]) -> np.ndarray:
     """
-    Mean of the processing rates of the servers, in pax per hour, weighted by priority: weight = 1 / (priority - min priority + 1)
-    (lower value = favoured: priorities 1, 2, 3 weigh 1, 1/2, 1/3). A server without "priority" gets its position in the registry.
-    With equal priorities it is the plain mean, with equal rates it is that rate.
+    Weights of the servers in the means over the registry: 1 / (priority - min priority + 1) (lower value = favoured:
+    priorities 1, 2, 3 weigh 1, 1/2, 1/3). A server without "priority" gets its position in the registry.
     """
     if not server_registry:
         raise ValueError("server_registry is empty.")
-    rates = np.array([60.0 / _mean_processing_time(p, _label_of(k, p)) for k, p in server_registry.items()])
     prio = np.array([float(p.get("priority", i + 1)) for i, p in enumerate(server_registry.values())])
-    return float(np.average(rates, weights=1.0 / (prio - prio.min() + 1.0)))
+    return 1.0 / (prio - prio.min() + 1.0)
+
+def mean_processing_rate(server_registry: dict[str, dict]) -> float:
+    """
+    Mean of the processing rates of the servers, in pax per hour, weighted by priority (_priority_weights).
+    With equal priorities it is the plain mean, with equal rates it is that rate.
+    """
+    rates = np.array([60.0 / _mean_processing_time(p, _label_of(k, p)) for k, p in server_registry.items()])
+    return float(np.average(rates, weights=_priority_weights(server_registry)))
+
+def staff_per_lane(params: dict) -> int:
+    """Staff on duty needed to open a server (key "staff" of the registry, 1 if missing)."""
+    return int(params.get("staff", 1))
+
+def mean_staff_per_lane(server_registry: dict[str, dict]) -> float:
+    """Mean staff per server, weighted by priority as mean_processing_rate (the sigma_bar of the budget ratio)."""
+    staff = np.array([staff_per_lane(p) for p in server_registry.values()], dtype=float)
+    return float(np.average(staff, weights=_priority_weights(server_registry)))
 
 def get_processing_rate_by_label(server_registry: dict[str, dict], bin_minutes: float = 15.0) -> dict[str, float]:
     """Processing rate of each server, in pax per bin of bin_minutes, keyed by label."""
@@ -256,6 +271,11 @@ def validate_intervals(intervals: list[Interval], require_contiguous: bool = Tru
             )
 
     return ordered
+
+def intervals_of_week(schedules: dict) -> list[Interval]:
+    """{day: {lane: [(start, end), ...]}} (schedules of a planner or of the MILP) -> flat list of Interval of all the days."""
+    return [iv for sched in schedules.values()
+            for iv in server_schedule_to_intervals({lab: ivs for lab, ivs in sched.items() if ivs})]
 
 def server_schedule_to_intervals(server_schedule: dict[str, list[tuple]]) -> list[Interval]:
     """

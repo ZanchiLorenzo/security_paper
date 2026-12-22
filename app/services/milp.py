@@ -2,32 +2,20 @@
 Integrated weekly MILP
  
 Inputs
-    arrivals        DataFrame (days x slots) from security_class.arrivals_by_day: expected pax per slot.
-    server_registry lane registry of the lanes to optimise; pax per slot of every lane from get_processing_rate_by_label. The order
-                    of the lanes is the priority order.
+    arrivals        DataFrame (days x slots): expected pax per slot.
+    server_registry lane registry of the lanes to optimize; pax per slot of every lane from get_processing_rate_by_label.
     lengths         allowed window lengths, in hours
     length_total    {length [h]: max number of windows of that length over the whole horizon}
-    length_per_day   {length [h]: max number of windows of that length on each day}
-    drain_rate      pax per hour served once all the lanes are closed (the drain of the simulator and of fluid_approx). The queue
-                    left when the last window closes is served by the drain, and its waiting time is counted in the objective; the
-                    drain works until the queue is empty, in E extra slots after midnight with no arrivals. Every passenger is
-                    served, so the model is feasible for every budget. None = no drain: the queue must be empty at midnight (the
-                    model can then be infeasible).
+    length_per_day  {length [h]: max number of windows of that length on each day}
+    drain_rate      pax per hour served once all the lanes are closed
     service_hours   optional service hours: at least one lane must be open in every slot that overlaps [start, end).
-                    (start, end) for every day or {day: (start, end)}, as "HH:MM" or Timestamps (see results.service_slots;
-                    results.service_hours_from_flights builds them from the departures). The windows that provide this service
-                    use the budgets like any other window. None = no service required.
-    same_windows    optional consistency between days: the windows (length, start) of this set are the same on every day, i.e.
-                    y[n,g,l,s] = y[n',g,l,s] for every pair of days n != n', every group g and every (l, s) of the set. The set is
-                    given as pairs (length [h], start "HH:MM"); a start None stands for all the starts of that length; "all" for
-                    every admissible (length, start). None = no constraint. The starts must be slots of the model grid.
+    same_windows    optional consistency between days: the windows (length, start) of this set are the same on every day
  
 Notation: day n, slot t = 0..T-1 (from the first slot with arrivals or with required service of any day to the end of the day),
 dt = slot length in minutes,
 a[n,t] = expected arrivals in slot t, mu_g = pax per slot of each lane of rate group g.
 y[n,g,l,s] (integer) = windows of length l starting in slot s on lanes of group g. Lanes with the same rate are interchangeable;
-the windows are assigned to lanes afterwards with first fit, which is exact for intervals.
-Service hours: sum_g u[n,g,t] >= 1 for every required slot t of day n.
+the windows are assigned to lanes afterwards with first fit.
 With the drain (d = pax per slot): z[n,t] (binary, t < T) = 1 if the drain is active in slot t; nondecreasing in t, and no lane open
 where it is 1; the capacity of slot t gets + d z[n,t]. Slots T .. T+E-1 come after midnight: no arrivals, no lane, capacity d, queue
 empty at the end. E = ceil(max_n sum_t a[n,t] / d): the drain alone can clear any queue, since the queue at midnight is at most
@@ -36,6 +24,11 @@ the demand of the day.
 Output: a ScheduleResult (results.py). info: status, solve_seconds, gap, bound, wait_area (waiting time of the model, area
 under Q, pax * min), wait_mean (wait_area / pax), n_integers, drain_rate, and, with the drain, drain_used (the drain served
 someone on some day), drain_slots (slots in which it served someone, over the horizon) and drain_slots_by_day.
+
+Progress (progress=True): the solver reports every improving solution and its bounds while it runs (HiGHS callbacks), so
+one long run tells where a shorter time limit would have stopped:
+    res.extras["progress"]     DataFrame time_s, objective, bound: incumbent and bound over time
+    milp_incumbent(res, t)     the best schedule after t seconds, as a ScheduleResult (None if there was none yet)
 """
 import dataclasses
 import logging
@@ -166,7 +159,40 @@ def _setup(arrivals, server_registry, lengths, week_budget, day_budget, same_win
     return _Setup(A_full, tod_full, dt, off, list(A.index), a, d, E, rates, G, hours, cells, wb, db, cover, idx, same,
                   open_slots)
 
-def _solve(m, time_limit, mip_gap, verbose):
+SAMPLE_SECONDS = 1.0         # progress=True: the bound is recorded at most once per SAMPLE_SECONDS
+
+class _Progress:
+    """Incumbents and bounds of HiGHS while it runs: every improving solution (the counts y), and the bound once a second."""
+
+    def __init__(self, m, S: _Setup):
+        self.m, self.S = m, S
+        self.log = []                # (time [s], objective of the incumbent, bound)
+        self.incumbents = []         # (time [s], objective, y as integers in the order of S.idx)
+
+    def attach(self, opt):
+        """Subscribe to the callbacks of the HiGHS model that opt will solve (opt.set_instance must have been called)."""
+        h = opt._solver_model
+        if not hasattr(h, "cbMipImprovingSolution"):
+            raise RuntimeError("progress=True needs a highspy with callbacks (cbMipImprovingSolution, cbMipInterrupt)")
+        cols = opt._pyomo_var_to_solver_var_map
+        self.cols = np.array([cols[id(self.m.y[i])] for i in self.S.idx])
+        h.cbMipImprovingSolution.subscribe(self._improving)
+        h.cbMipInterrupt.subscribe(self._sample)                     # called often: the bound is sampled once a second
+
+    def _improving(self, e):
+        d = e.data_out
+        y = np.rint(np.asarray(d.mip_solution)[self.cols]).astype(int)
+        self.incumbents.append((float(d.running_time), float(d.mip_primal_bound), y))
+        self.log.append((float(d.running_time), float(d.mip_primal_bound), float(d.mip_dual_bound)))
+
+    def _sample(self, e):
+        d = e.data_out
+        t = float(d.running_time)
+        if not self.log or t - self.log[-1][0] >= SAMPLE_SECONDS:
+            self.log.append((t, float(d.mip_primal_bound), float(d.mip_dual_bound)))
+
+
+def _solve(m, time_limit, mip_gap, verbose, progress: Optional[_Progress] = None):
     """appsi_highs. Returns (termination condition, best bound). Raises RuntimeError if infeasible or failed."""
     opt = pyo.SolverFactory("appsi_highs")
     opt.config.stream_solver = bool(verbose)
@@ -178,6 +204,9 @@ def _solve(m, time_limit, mip_gap, verbose):
     if not verbose:
         quiet = logging.getLogger("highs_quiet"); quiet.setLevel(logging.CRITICAL)
         opt.config.solver_output_logger = quiet
+    if progress is not None:                     # the HiGHS model is built now, so that the callbacks can be attached to it
+        opt.set_instance(m)
+        progress.attach(opt)
     res = opt.solve(m, load_solutions=False, tee=bool(verbose))
     tc = res.solver.termination_condition
     if tc == pyo.TerminationCondition.infeasible:
@@ -196,15 +225,22 @@ def _solve(m, time_limit, mip_gap, verbose):
         bound = float("nan")
     return tc, bound
 
-def _result(m, S: _Setup, tc, bound: float, wait_area: float, t0: float) -> ScheduleResult:
-    """Windows of the solved model -> ScheduleResult. wait_area: total waiting time of the model [pax * min]."""
-    chosen = [(i, int(round(pyo.value(m.y[i])))) for i in S.idx if pyo.value(m.y[i]) > 0.5]
+def _windows(S: _Setup, chosen) -> list:
+    """[(index of y, count)] -> windows (day, lane, start slot on the day grid, length in slots), lanes by first fit."""
     windows = []
     for n, day in enumerate(S.days):
         for g, (mu, labs) in enumerate(S.G):                                 # windows of a group -> its lanes
             wins = [(s, S.cells[h]) for (nn, gg, h, s), k in chosen if nn == n and gg == g for _ in range(k)]
             for lab, ws in first_fit(wins, labs).items():
                 windows += [(day, lab, S.off + s, l) for s, l in ws]       # model slot -> day grid
+    return windows
+
+
+def _result(m, S: _Setup, tc, bound: float, wait_area: float, t0: float,
+            progress: Optional[_Progress] = None) -> ScheduleResult:
+    """Windows of the solved model -> ScheduleResult. wait_area: total waiting time of the model [pax * min]."""
+    chosen = [(i, int(round(pyo.value(m.y[i])))) for i in S.idx if pyo.value(m.y[i]) > 0.5]
+    windows = _windows(S, chosen)
 
     N, T = S.a.shape
     drain = {}
@@ -226,7 +262,14 @@ def _result(m, S: _Setup, tc, bound: float, wait_area: float, t0: float) -> Sche
     if S.d is not None:
         info.update(drain_used=any(v > 0 for v in drain.values()), drain_slots=int(sum(drain.values())),
                     drain_slots_by_day=drain)
-    return build_result("milp", S.A_full, S.rates, windows, S.hours, info=info, days=S.days)
+    extras = {}
+    if progress is not None:
+        extras["progress"] = pd.DataFrame(progress.log, columns=["time_s", "objective", "bound"]).sort_values(
+            "time_s", kind="stable").reset_index(drop=True)
+        extras["incumbents"] = [(t, obj, _windows(S, [(i, int(k)) for i, k in zip(S.idx, y) if k > 0]))
+                                for t, obj, y in progress.incumbents]
+        extras["arrivals"], extras["n_pax"] = S.A_full, n_pax
+    return build_result("milp", S.A_full, S.rates, windows, S.hours, info=info, days=S.days, extras=extras)
 
 # model: minimum waiting time
 def _build_model(S: _Setup):
@@ -308,9 +351,9 @@ def _build_model(S: _Setup):
 
 def solve_weekly_milp(arrivals: pd.DataFrame, server_registry: dict,
                       lengths, length_total: Optional[dict] = None, length_per_day: Optional[dict] = None,
-                      window_cost: float = 1e-6, time_limit: Optional[float] = None, mip_gap: float = 0.0,
+                      time_limit: Optional[float] = None, mip_gap: float = 0.0,
                       verbose: bool = False, same_windows=None, drain_rate: Optional[float] = None,
-                      service_hours=None) -> ScheduleResult:
+                      service_hours=None, progress: bool = False) -> ScheduleResult:
     """
     Model A: minimum waiting time
     drain_rate : pax per hour served once all the lanes are closed (see the module docstring); None = queue empty at midnight.
@@ -318,34 +361,42 @@ def solve_weekly_milp(arrivals: pd.DataFrame, server_registry: dict,
     same_windows : windows (length, start) that must be the same on every day (None, "all" or [(length_h, "HH:MM"), ...]).
     window_cost : tiny cost per window, in the units of the objective (waiting time in pax * hours)
     time_limit : seconds; mip_gap: relative gap.
+    progress : record incumbents and bounds while the solver runs (see the module docstring and milp_incumbent).
     """
+    window_cost = 1e-6
     S = _setup(arrivals, server_registry, lengths, length_total, length_per_day, same_windows, drain_rate, service_hours)
     m, wait_area = _build_model(S)
+
     # objective: waiting time + tiny cost per window
     m.obj = pyo.Objective(expr=wait_area / 60.0 + float(window_cost) * pyo.quicksum(m.y[i] for i in S.idx), sense=pyo.minimize)
 
+    rec = _Progress(m, S) if progress else None
     t0 = time.time()
-    tc, bound = _solve(m, time_limit, mip_gap, verbose)
-    return _result(m, S, tc, bound, wait_area=float(pyo.value(wait_area)), t0=t0)
+    tc, bound = _solve(m, time_limit, mip_gap, verbose, rec)
+    return _result(m, S, tc, bound, wait_area=float(pyo.value(wait_area)), t0=t0, progress=rec)
 
-def min_windows_to_clear(arrivals: pd.DataFrame, server_registry: dict, length: float, day_budget: Optional[int] = None,
-                         time_limit: Optional[float] = None, verbose: bool = False, same_windows=None,
-                         service_hours=None) -> dict:
+
+def milp_incumbent(res: ScheduleResult, t: float) -> Optional[ScheduleResult]:
     """
-    Smallest number of windows of `length` hours (single length) with which the queue is empty at midnight on every day: the
-    constraints of model A (service hours included) without the weekly budget (optional daily budget) and without drain. It is the smallest weekly budget
-    for which solve_weekly_milp without drain is feasible (with the drain every budget is). Without same_windows the days are independent, so the total is the sum of the minimum of each
-    day; with same_windows they are coupled and the minimum can be higher.
-    Returns dict(total, by_day={day: windows}, optimal, lower_bound). optimal=False: the time limit stopped the search, total is an
-    upper bound of the minimum and lower_bound the proved minimum so far.
-    Raises MILPInfeasible if the lanes (or the daily budget, or the consistency constraint) cannot empty the queue, MILPNoSolution
-    if the time limit ends without any solution.
+    The best schedule the solver had after t seconds of a run with progress=True: the result a run with time_limit=t would
+    have given, up to the timing of the solver. None if it had no solution yet.
+    info: status ("optimal" if the run was proved optimal by then, else "time_limit"), solve_seconds = t, objective, bound
+    (best bound at t), gap, wait_mean (waiting time of the model [min]: objective without the window cost, per pax).
     """
-    S = _setup(arrivals, server_registry, [length], None, None if day_budget is None else {float(length): day_budget},
-               same_windows, service_hours=service_hours)
-    m, _ = _build_model(S)
-    m.obj = pyo.Objective(expr=pyo.quicksum(m.y[i] for i in S.idx), sense=pyo.minimize)
-    tc, bound = _solve(m, time_limit, 0.0, verbose)
-    by_day = {day: int(round(sum(pyo.value(m.y[i]) for i in S.idx if i[0] == n))) for n, day in enumerate(S.days)}
-    return dict(total=sum(by_day.values()), by_day=by_day, optimal=tc == pyo.TerminationCondition.optimal,
-                lower_bound=math.ceil(bound - 1e-6) if np.isfinite(bound) else None)
+    if "incumbents" not in res.extras:
+        raise ValueError("the result has no progress: solve it with progress=True")
+    inc = [x for x in res.extras["incumbents"] if x[0] <= t]
+    if not inc:
+        return None
+    t_inc, obj, windows = inc[-1]
+    log = res.extras["progress"]
+    log = log[log["time_s"] <= t]
+    bound = float(log["bound"].max()) if len(log) else float("nan")       # the bound only grows (minimisation)
+    optimal = str(res.info["status"]) == "optimal" and t >= res.info["solve_seconds"]
+    if optimal:                                                           # the final bound proves it
+        bound = float(res.info["bound"])
+    wait = (obj - 1e-6 * len(windows)) * 60.0 / res.extras["n_pax"]          # objective: pax * h + window cost
+    info = dict(status="optimal" if optimal else "time_limit", solve_seconds=float(t), objective=obj, bound=bound,
+                gap=abs(obj - bound) / abs(obj) if np.isfinite(bound) and obj else float("nan"),
+                wait_mean=wait, incumbent_time_s=t_inc, drain_rate=res.info.get("drain_rate"))
+    return build_result("milp", res.extras["arrivals"], res.rates, windows, res.lengths, info=info, days=res.days)

@@ -33,6 +33,7 @@ pyjwt = "^2.13.0"
 # `poetry install --only main` e restare senza torch.
 pyomo = "^6.10.1"
 highspy = "^1.15.1"
+numba = "^0.68.1"
 [tool.poetry.group.compute.dependencies]
 torch = {version = "^2.14.0", source = "pytorch-cpu"}
 zuko = "^1.6.0"

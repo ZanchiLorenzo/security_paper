@@ -24,7 +24,7 @@ import pandas as pd
 
 import app.services.simulator.metrics as metrics
 from app.services.entities import Flight, Interval
-from app.services.samplers import ArrivalGenerator
+from app.services.arrival_processing.samplers import ArrivalGenerator
 from app.services.security_class import SimulationTask, SimulatorResults, single_scenario_worker
 from app.services.utils import server_schedule_to_intervals, validate_intervals
 

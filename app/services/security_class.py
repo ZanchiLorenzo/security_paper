@@ -10,6 +10,7 @@ import concurrent.futures
  
 from app.services.utils import (sort_labels_by_priority, get_processing_rate_by_label, mean_processing_rate,
                                 validate_intervals)
+from app.services.preprocessing import arrivals_by_day
 from app.services.coverage_dp import (
     MultiAllocation, solve_coverage_batch_multi, allocate_milp, solve_allocated_multi, 
     effective_grid
@@ -18,25 +19,12 @@ from app.services.results import ScheduleResult, build_result, service_slots
  
 from app.services.entities import  Interval, Flight, Passenger
 from app.services.simulator.simulation import QueueSimulationSinglequeue
-from app.services.samplers import ArrivalScenario, ArrivalGenerator
+from app.services.arrival_processing.samplers import ArrivalScenario, ArrivalGenerator
 import app.services.simulator.metrics as metrics
  
 logger = logging.getLogger(__name__)
  
-# Arrivals and demand grids
-def arrivals_by_day(arrivals: pd.Series) -> pd.DataFrame:
-    """
-    Expected pax per slot over several days (Series with a regular DatetimeIndex, e.g. what preprocessing.get_flights returns)
-    -> DataFrame days x slots on a full-day grid: index = day, columns = slot start as time of day (TimedeltaIndex),
-    missing slots = 0.
-    """
-    step = arrivals.index[1] - arrivals.index[0]
-    day = arrivals.index.normalize()
-    df = pd.DataFrame({"day": day, "tod": arrivals.index - day, "pax": arrivals.to_numpy(float)})
-    out = df.pivot_table(index="day", columns="tod", values="pax", aggfunc="sum")
-    slots = pd.to_timedelta(np.arange(int(pd.Timedelta(days=1) / step)) * (step / pd.Timedelta(minutes=1)), unit="min")
-    return out.reindex(columns=slots).fillna(0.0)
- 
+# Arrivals and demand grids 
 def arrivals_to_demand_grid(arrivals, mean_processing_rate: float, bin_minutes: float = 15.0, n_rows: Optional[int] = None) -> np.ndarray:
     """
     Demand grid for the coverage DP of one day: arrivals split in unit-capacity layers, D[r, t] in [0, 1] = share of the r-th
