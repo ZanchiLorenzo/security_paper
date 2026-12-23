@@ -1,14 +1,14 @@
 """
-The two planning models (paper, Section "Planning models"). Both describe a schedule as counts of columns:
+The two planning models, both describe a schedule as counts of columns:
     sizing     column = window (lane group g, length l, start s); x[n, c] = windows of that kind opened on day n
-    rostering  column = shift j;                                    x[n, c] = staff working shift j on day n
-and both give u[n, g, t], the open lanes of group g in slot t of day n, from which every method computes the capacity.
+    rostering  column = shift j;                                  x[n, c] = number of staff working shift j on day n
+and both give u[n, g, t], the number of open lanes of group g in slot t of day n.
 
-    sizing = SizingModel(inst, lengths=[2], hours_week=210)
-    rostering = RosteringModel(inst, shifts, hours_week=420, min_full_time=40)
+    sizing = SizingModel(inst, lengths=[2], hours_week=210, hours_day=30, same_windows=None)
+    rostering = RosteringModel(inst, shifts, hours_week=420, min_full_time=40, same_shifts=None)
 
 What a model offers to the methods (planning.methods) and to the annealing (planning.annealing):
-    build(m)                      pyomo: variables x (and u) and the constraints of the model; returns u[(n, g, t)]
+    build(m)                      pyomo: builds variables and constraints of the model; returns u[n, g, t]
     lanes(counts_day)             (G, T) open lanes of one day for given counts, outside the MILP
     lane_windows(counts_day, u)   {lane: [(start, length)]}: the intervals in which every lane is open (model grid)
     result(method, counts)        ScheduleResult
@@ -28,7 +28,6 @@ import pyomo.environ as pyo
 
 from app.services.planning.instance import Instance, budget_ratio
 from app.services.results import ScheduleResult, build_result, first_fit
-
 
 class _Model:
     """What the sizing and the rostering model share: budgets, consistency, service, results."""
@@ -159,11 +158,10 @@ class _Model:
 
 class SizingModel(_Model):
     """
-    Lanes opened in windows of admissible lengths (paper, Section "Sizing model").
+    Lanes opened in windows of admissible lengths.
         lengths       admissible window lengths [h]; a length longer than the model horizon is left out
         hours_week    budget of lane-hours over the week (None = no budget); hours_day: on each day
-        same_windows  windows that must be the same on every day: None, "all", or [(length [h], "HH:MM"), ...] ("HH:MM"
-                      None = every start of that length)
+        same_windows  windows that must be the same on every day: None, "all", or [(length [h], "HH:MM"), ...]
     Column c = (group, length, start): cover[c] = the slots of the window.
     """
     kind = "sizing"
@@ -176,7 +174,7 @@ class SizingModel(_Model):
             l = h * 60.0 / inst.slot_minutes
             if abs(l - round(l)) > 1e-9:
                 raise ValueError(f"length {h} h is not a whole number of {inst.slot_minutes:g}-minute slots")
-            if round(l) <= inst.T:                                           # longer than the horizon: cannot be opened
+            if round(l) <= inst.T: # longer than the horizon: cannot be opened
                 lens[h] = int(round(l))
         if not lens:
             raise ValueError("no window length fits in the model horizon")
@@ -222,7 +220,7 @@ class SizingModel(_Model):
         return np.stack([counts_day[cols] @ self.cover[cols] for cols in self.cols_of_group]).astype(int)
 
     def lane_windows(self, counts_day, u_day=None) -> dict:
-        """The windows of every group given to its lanes with the first-fit rule (u_day is not used)."""
+        """The windows of every group given to its lanes with the first-fit rule."""
         out = {}
         for g, cols in enumerate(self.cols_of_group):
             wins = [(int(self.start[c]), int(self.length[c])) for c in cols for _ in range(int(counts_day[c]))]
@@ -247,10 +245,9 @@ class SizingModel(_Model):
             counts[day_pos[w.day], self._column[key]] += 1
         return counts
 
-
 class RosteringModel(_Model):
     """
-    Staff shifts from an enumerated set (paper, Section "Rostering model").
+    Staff shifts from an enumerated set.
         shifts         list of Shift (planning.shifts.enumerate_shifts or make_shift); names must be unique
         hours_week     budget of paid staff-hours over the week (None = no budget); hours_day: on each day
         min_full_time  minimum number of full-time shifts over the week

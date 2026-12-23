@@ -389,10 +389,10 @@ def simulated_annealing(model, start: ScheduleResult, flight_demand, *, drain_ra
     n_scenarios, sim_seed: scenarios of the simulator used by the search (common random numbers)
     scope           "week": columns can change day, change shape and be added within the budgets; "day": every day
                     keeps its columns, which only move within the day
-    seed            random seed of the search
+    seed            random seed of the search (several runs with different seeds and sim_seed give the spread of the method)
 
     info of the result: status "feasible", solve_seconds, wait_mean (mean simulated wait of the search), wait_start,
-    service_gaps, n_iter, n_accepted, n_restarts, n_day_simulations, n_scenarios, sim_seed, scope, T0.
+    service_gaps, n_iter, n_accepted, n_restarts, n_day_simulations, n_scenarios, sim_seed, scope, seed, T0.
     trace: one row per iteration (0 = start): iter, time_s, T, move (kind proposed; None if no move was found),
     accepted, E_cand (energy of the candidate; NaN if not simulated), E_cur, E_best (energy [min]).
     """
@@ -453,7 +453,8 @@ def simulated_annealing(model, start: ScheduleResult, flight_demand, *, drain_ra
         raise RuntimeError("the annealing produced an infeasible schedule: " + "; ".join(errors))
     info = dict(status="feasible", gap=np.nan, solve_seconds=time.perf_counter() - t_start, wait_mean=plan.mean_wait,
                 wait_start=wait0, service_gaps=int(plan.gap.sum()), n_iter=it, n_accepted=n_acc,
-                n_restarts=n_restarts, n_day_simulations=plan.n_sim, n_scenarios=n_scenarios, sim_seed=sim_seed, scope=scope, T0=T0)
+                n_restarts=n_restarts, n_day_simulations=plan.n_sim, n_scenarios=n_scenarios, sim_seed=sim_seed,
+                scope=scope, seed=seed, T0=T0)
     res = model.result("annealing", plan.counts, info)
     if verbose:
         print(f"SA done: {it} iterations, mean simulated wait {wait0:.3f} -> {plan.mean_wait:.3f} min "

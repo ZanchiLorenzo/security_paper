@@ -7,13 +7,17 @@ Panels sharing the time axis:
     lanes       sizing: load of every lane row (layer grid, with what each row inherits from the rows below) and the windows
                 the schedule opens: grey = demand covered, red = idle capacity, green = demand uncovered; black step =
                 original layer demand, when inheriting changes it
-    shifts      rostering: one row per shift worked on the day (full time / part time, break hatched), with its staff
+    shifts      rostering: the shifts worked (full time / part time, break hatched), with their staff; packed in rows: in
+                order of start, a shift goes to the lowest row that is free, so the panel stays low
     staff       rostering only: staff at work, staff working in the open lanes (the others cannot open one more lane,
                 e.g. one person when a lane needs two) and open lanes (right axis). In rostering the lanes are not tied
                 to shifts: in every slot the staff at work open the lanes that give the most capacity
     demand      arrivals and capacity of the open lanes [pax per slot], shaded = arrivals within capacity
-    queue       fluid queue (black) and, if sim is given, the simulated queue (red: mean, band p5-p95) on the left axis;
+    queue       if sim is given, the simulated queue (red: mean, band p5-p95), and with show_fluid the fluid queue (black),
+                on the left axis;
                 capacity (green), drain when in use (dark green) and simulated throughput (green dashed) on the right axis
+Title: model | method | date | windows or shifts | budget ratio, and the simulated waiting time (mean, p50, p95, share
+over the thresholds). Time labels on the first and the last panel (one day: every 2 hours).
 """
 from typing import Optional
 
@@ -26,18 +30,19 @@ from matplotlib.patches import Patch, Rectangle
 
 from app.services.simulator.fast_simulator import FastSimResults
 from app.services.results import ScheduleResult
-from app.services.schedule_metrics import coverage_metrics, demand_grids, fluid_curves
+from app.services.schedule_metrics import demand_grids, fluid_curves
 from app.services.utils import mean_processing_rate, staff_per_lane
 
 GREY, GREEN, RED, WHITE = "#9e9e9e", "#00b70f", "#ff0000", "#ffffff"
 DRAIN = "#14601a"                                                     # dark variant of tab:green
-FULL_TIME, PART_TIME = "#4c72b0", "#dd8452"                           # shifts of the rostering model
+FULL_TIME, PART_TIME = "#a8c8e8", "#f6c28b"                           # shifts of the rostering model (black text)
+SHIFT_FONT = dict(day=7, week=6)                                      # font size of the shift labels
 LEGEND = dict(fontsize=6.5, loc="upper right", handlelength=1.2, borderpad=0.4, labelspacing=0.3)
 
 
 def plot_result(res: ScheduleResult, server_registry: dict, sim: Optional[FastSimResults] = None, day=None,
                 drain_rate: Optional[float] = None, budget_ratio: Optional[float] = None, sim_bin: float = 5.0,
-                queue_max: Optional[float] = None, title_prefix: str = "", show: bool = True):
+                queue_max: Optional[float] = None, title_prefix: str = "", show_fluid: bool = False, show: bool = True):
     """
     res              ScheduleResult of any model and method
     server_registry  for the mean rate of a lane (layer grid of sizing) and the staff per lane (rostering)
@@ -46,6 +51,7 @@ def plot_result(res: ScheduleResult, server_registry: dict, sim: Optional[FastSi
     drain_rate       as in fluid_curves (fluid queue after the last closure)
     budget_ratio     shown in the title if given
     sim_bin          bin of the simulated timeline [min]
+    show_fluid       also draw the fluid queue (black) in the queue panel
     show             True: plt.show() and return None; False: return the figure
     """
     days = sorted(res.df_curves) if day is None else [pd.Timestamp(day)]
@@ -54,17 +60,20 @@ def plot_result(res: ScheduleResult, server_registry: dict, sim: Optional[FastSi
     bm = float(res.bin_minutes)
     roster = res.model == "rostering" and res.shifts is not None
 
-    if roster:                                                       # rows of the shift panel: the busiest day
-        n_rows = max(1, max(int((res.shifts["day"] == d).sum()) for d in days))
+    fig_w = 10 if one_day else 18
+    if roster:                                                       # rows of the shift panel: packed, the busiest day
+        rows_of = {d: _shift_rows(res.shifts[res.shifts["day"] == d], one_day, 24.0 * len(days) + 2.0, fig_w)
+                   for d in days}
+        n_rows = max([1] + [max(r.values()) + 1 for r in rows_of.values() if r])
         fig, (ax, ax_s, ax2, ax3) = plt.subplots(
-            4, 1, sharex=True, figsize=(10 if one_day else 18, 0.3 * n_rows + 6),
+            4, 1, sharex=True, figsize=(fig_w, 0.3 * n_rows + 6),
             gridspec_kw={"height_ratios": [max(1.5, 0.3 * n_rows), 1.5, 2, 2]})
         ax_sb = ax_s.twinx()
         sigma = {str(p.get("label", k)): staff_per_lane(p) for k, p in server_registry.items()}
         panels = (ax, ax_s, ax2, ax3)
     else:
         n_rows = max(len(labels), 1)
-        fig, (ax, ax2, ax3) = plt.subplots(3, 1, sharex=True, figsize=(10 if one_day else 18, 0.25 * n_rows + 4.5),
+        fig, (ax, ax2, ax3) = plt.subplots(3, 1, sharex=True, figsize=(fig_w, 0.25 * n_rows + 4.5),
                                            gridspec_kw={"height_ratios": [2, 2, 2]})
         mean_rate = mean_processing_rate(server_registry) * bm / 60.0
         panels = (ax, ax2, ax3)
@@ -81,7 +90,7 @@ def plot_result(res: ScheduleResult, server_registry: dict, sim: Optional[FastSi
 
         if roster:                                                   # shifts, staff and open lanes
             shifts = res.shifts[res.shifts["day"] == d]
-            _draw_shifts(ax, shifts, one_day)
+            _draw_shifts(ax, shifts, rows_of[d], one_day)
             _draw_staff(ax_s, ax_sb, shifts, curves, tv, edges, sigma)
         else:                                                        # lane rows and windows
             ml, inh = _draw_lanes(ax, res, d, tv, edges, labels, mean_rate, one_day)
@@ -93,8 +102,9 @@ def plot_result(res: ScheduleResult, server_registry: dict, sim: Optional[FastSi
         ax2.stairs(dem, edges, color="royalblue", linewidth=1.2)
         ax2.stairs(proc, edges, color="tab:green", linewidth=1.2)
 
-        # fluid queue, capacity and drain
-        #ax3.stairs(curves["queue_end"].to_numpy(float), edges, color="black", linewidth=1.1)
+        # fluid queue (on request), capacity and drain
+        if show_fluid:
+            ax3.stairs(curves["queue_end"].to_numpy(float), edges, color="black", linewidth=1.1)
         ax3b.stairs(proc, edges, color="tab:green", linewidth=1.2)
         drain = np.where(_drain_used(curves, tv, bm, tl), curves["drain"].to_numpy(float), 0.0)
         if (drain > 0).any():                                        # drain: dark green, only where it serves someone
@@ -109,8 +119,7 @@ def plot_result(res: ScheduleResult, server_registry: dict, sim: Optional[FastSi
                 ax.text((a + b) / 2, r + 0.5, f"{(b - a) * 24:g}h", ha="center", va="center", fontsize=8)
 
     # simulated queue and throughput
-    handles = []
-    # handles = [Line2D([0], [0], color="black", lw=1.1, label="queue fluid")]
+    handles = [Line2D([0], [0], color="black", lw=1.1, label="queue fluid")] if show_fluid else []
     if sim is not None:
         edges = mdates.date2num(pd.DatetimeIndex(tl["time"]).append(
             pd.DatetimeIndex([tl["time"].iloc[-1] + pd.Timedelta(minutes=sim_bin)])))
@@ -119,18 +128,20 @@ def plot_result(res: ScheduleResult, server_registry: dict, sim: Optional[FastSi
                    linewidth=0)
         ax3.stairs(tl["queue_mean"], edges, color="tab:red", linewidth=1.3)
         ax3b.stairs(tl["served"] * bm / sim_bin, edges, color="tab:green", linewidth=0.9, linestyle="--")
-        handles += [Line2D([0], [0], color="tab:red", lw=1.3, label="queue sim (mean, p5-p95)"),
+        handles += [Line2D([0], [0], color="tab:red", lw=1.3, label="queue sim mean, p5-p95"),
                     Line2D([0], [0], color="tab:green", lw=0.9, ls="--", label="throughput sim")]
     handles.append(Line2D([0], [0], color="tab:green", lw=1.2, label="capacity"))
     if drain_drawn:
-        handles.append(Line2D([0], [0], color=DRAIN, lw=1.2, label="drain (in use)"))
+        handles.append(Line2D([0], [0], color=DRAIN, lw=1.2, label="drain"))
 
     # axes, legends
     ax.set_ylim(0, n_rows)
     if roster:
         ax.set_yticks([]); ax.set_ylabel("shifts")
-        ax.legend(handles=[Patch(color=FULL_TIME, label="full time"), Patch(color=PART_TIME, label="part time"),
-                           Patch(facecolor="white", edgecolor="black", hatch="////", label="break")], **LEGEND)
+        ax.legend(handles=[Patch(facecolor=FULL_TIME, edgecolor="black", linewidth=0.6, label="full time"),
+                           Patch(facecolor=PART_TIME, edgecolor="black", linewidth=0.6, label="part time"),
+                           Patch(facecolor="white", edgecolor="black", hatch="////", label="break")],
+                  **{**LEGEND, "loc": "lower right"}, bbox_to_anchor=(1.0, 1.0), ncol=3, frameon=False)  # above the panel
         ax_s.set_ylabel("staff"); ax_s.set_ylim(bottom=0)
         ax_s.yaxis.set_major_locator(plt.MaxNLocator(integer=True))
         top = max(ax_s.get_ylim()[1], 1.0)                           # lanes on the scale of the staff they use
@@ -157,10 +168,12 @@ def plot_result(res: ScheduleResult, server_registry: dict, sim: Optional[FastSi
     ax3b.legend(handles=handles, **LEGEND)
 
     for a_ in panels:
-        if one_day:
-            a_.xaxis.set_major_locator(mdates.HourLocator())
+        if one_day:                                                  # labels every 2 hours; minor: 15 min (lane cells) or 1 h
+            a_.xaxis.set_major_locator(mdates.HourLocator(byhour=range(0, 24, 2)))
             a_.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
-            a_.xaxis.set_minor_locator(mdates.MinuteLocator(byminute=range(0, 60, 15)))
+            a_.xaxis.set_minor_locator(mdates.HourLocator() if roster else mdates.MinuteLocator(byminute=range(0, 60, 15)))
+            if roster:
+                a_.grid(axis="x", which="minor", alpha=0.15)
         else:
             a_.xaxis.set_major_locator(mdates.DayLocator())
             a_.xaxis.set_major_formatter(mdates.DateFormatter("%a %d/%m"))
@@ -176,31 +189,34 @@ def plot_result(res: ScheduleResult, server_registry: dict, sim: Optional[FastSi
         ax.hlines(np.arange(1, n_rows), 0, 1, transform=ax.get_yaxis_transform(), color="lightgray", linewidth=0.3,
                   zorder=2.5)
     ax.set_xlim(days[0], x_end)
+    for a_ in panels:                                                # time labels on the first and the last panel
+        a_.tick_params(axis="x", which="both", labelbottom=a_ in (panels[0], panels[-1]), labelrotation=0)
+        if one_day:
+            a_.tick_params(axis="x", which="major", labelsize=8)
 
-    # title
-    m = coverage_metrics(res, days[0] if one_day else None)
-    txt = f"covered demand = {m['coverage']:.1f}% | excess capacity = {m['excess_capacity']:.1f}%"
-    if budget_ratio is not None:
-        txt += f" | budget ratio = {budget_ratio:.2f}"
+    # title: model | method | date | windows or shifts | budget ratio, and the simulated waiting time
+    when = f"{days[0]:%d/%m}" if one_day else f"{days[0]:%d/%m}-{days[-1]:%d/%m}"
+    parts = [title_prefix, f"{res.model} | {res.method}", when]
     if roster:
         sh = res.shifts[res.shifts["day"].isin(days)]
         counts = sh.groupby("paid_h")["staff"].sum().sort_index()
-        title = (f"shifts: {' + '.join(f'{n}×{h:g}h' for h, n in counts.items()) or 'none'} "
-                 f"({(sh['staff'] * sh['paid_h']).sum():g} staff-h) | {txt}")
+        parts.append(f"shifts: {' + '.join(f'{n}×{h:g}h' for h, n in counts.items()) or 'none'} "
+                     f"({(sh['staff'] * sh['paid_h']).sum():g} staff-h)")
     else:
         windows = [(pd.Timestamp(e) - pd.Timestamp(s)) / pd.Timedelta(hours=1) for d in days
                    for v in res.schedules[d].values() for s, e in v]
         counts = pd.Series(windows, dtype=float).round(2).value_counts().sort_index()
-        title = f"windows: {' + '.join(f'{n}×{h:g}h' for h, n in counts.items()) or 'none'} | {txt}"
+        parts.append(f"windows: {' + '.join(f'{n}×{h:g}h' for h, n in counts.items()) or 'none'}")
+    if budget_ratio is not None:
+        parts.append(f"budget ratio = {budget_ratio:.2f}")
+    title = " | ".join(p for p in parts if p)
     if sim is not None:
         k = sim.kpis[days[0]] if one_day else sim.kpis_week
-        over = {c: v for c, v in k.items() if c.startswith("over_")}
-        over_txt = ", ".join(f"over {c[5:]}' {v:.1f}%" for c, v in over.items())
-        title += f"\nsim wait = {k['mean']:.2f} min (p50 {k['p50']:.1f}, p95 {k['p95']:.1f}{', ' + over_txt if over_txt else ''})"
-    when = days[0].strftime("%a %d/%m/%Y") if one_day else f"{days[0]:%d/%m} - {days[-1]:%d/%m/%Y}"
-    fig.suptitle(" ".join(x for x in (title_prefix, when) if x) + f" | {title}", fontsize=10)
+        over = ", ".join(f">{c[5:]}' = {v:.1f}%" for c, v in k.items() if c.startswith("over_"))
+        title += (f"\nwait mean = {k['mean']:.2f} min, p50 = {k['p50']:.1f}, p95 = {k['p95']:.1f}"
+                  + (f", {over}" if over else ""))
+    fig.suptitle(title, fontsize=10)
 
-    fig.autofmt_xdate(rotation=90 if one_day else 0, ha="center")
     fig.tight_layout()
     if show:
         plt.show()
@@ -239,18 +255,40 @@ def _draw_lanes(ax, res, d, tv, edges, labels, mean_rate, one_day) -> tuple:
     return len(lengths) > 1, inherited
 
 
-def _draw_shifts(ax, shifts: pd.DataFrame, one_day: bool):
-    """Rostering, one day: one row per shift worked (sorted by start), break hatched, the staff written in the bar."""
-    for r, s in enumerate(shifts.sort_values(["start", "end"]).itertuples(index=False)):
+def _shift_label(s, one_day: bool) -> str:
+    return f"{s.start:%H:%M}-{s.end:%H:%M} × {s.staff}" if one_day else f"×{s.staff}"
+
+
+def _shift_rows(shifts: pd.DataFrame, one_day: bool, span_h: float, fig_w: float) -> dict:
+    """
+    {index of shifts: row}: in order of start, every shift goes to the lowest row that is free at its start. A shift takes
+    its bar, or its label when the label is wider (width estimated from the number of characters and the figure width).
+    """
+    font = SHIFT_FONT["day" if one_day else "week"]
+    hours_per_pt = span_h / (0.8 * fig_w * 72.0)                     # the axes take about 80% of the figure width
+    ends, rows = [], {}
+    for s in shifts.sort_values(["start", "end"]).itertuples():
+        half = pd.Timedelta(hours=0.31 * font * len(_shift_label(s, one_day)) * hours_per_pt)
+        mid = s.start + (s.end - s.start) / 2
+        lo, hi = min(s.start, mid - half), max(s.end, mid + half)
+        r = next((k for k, e in enumerate(ends) if e <= lo), len(ends))
+        ends[r:r + 1] = [hi]
+        rows[s.Index] = r
+    return rows
+
+
+def _draw_shifts(ax, shifts: pd.DataFrame, rows: dict, one_day: bool):
+    """Rostering, one day: the shifts worked in their rows (_shift_rows), break hatched, the staff written in the bar."""
+    for s in shifts.itertuples():
+        r, color = rows[s.Index], FULL_TIME if s.full_time else PART_TIME
         a, b = mdates.date2num(s.start), mdates.date2num(s.end)
-        ax.add_patch(Rectangle((a, r + 0.12), b - a, 0.76, facecolor=FULL_TIME if s.full_time else PART_TIME,
-                               edgecolor="black", linewidth=0.6, zorder=3))
+        ax.add_patch(Rectangle((a, r + 0.12), b - a, 0.76, facecolor=color, edgecolor="black", linewidth=0.6, zorder=3))
         for bs, be in s.breaks:
             ax.add_patch(Rectangle((mdates.date2num(bs), r + 0.12), mdates.date2num(be) - mdates.date2num(bs), 0.76,
                                    facecolor="white", edgecolor="black", hatch="////", linewidth=0.4, zorder=4))
-        name = f"{s.start:%H:%M}-{s.end:%H:%M} × {s.staff}" if one_day else f"×{s.staff}"
-        ax.text((a + b) / 2 if not s.breaks else a + 0.2 * (b - a), r + 0.5, name, ha="center", va="center",
-                fontsize=7 if one_day else 6, color="white", zorder=5)
+        box = dict(boxstyle="square,pad=0.1", facecolor=color, edgecolor="none") if len(s.breaks) else None
+        ax.text((a + b) / 2, r + 0.5, _shift_label(s, one_day), ha="center", va="center",
+                fontsize=SHIFT_FONT["day" if one_day else "week"], color="black", zorder=5, bbox=box)
 
 
 def _draw_staff(ax, ax_lanes, shifts: pd.DataFrame, curves: pd.DataFrame, tv, edges, sigma: dict):

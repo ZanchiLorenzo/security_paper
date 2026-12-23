@@ -1,12 +1,12 @@
 """
-Shifts of the rostering model (paper, set J): start and end slot, full-time or part-time, optional break.
+Shifts of the rostering model: start and end slot, full-time or part-time, optional break.
 
     shifts = enumerate_shifts(inst, durations={8: True, 4: False}, step_minutes=30,
-                              part_time_starts=("05:00", "10:00"), breaks={8: (30, [3.5, 4.0])})
+                              part_time_starts=("05:00", "10:00"), breaks={8: (30, [4.0])})
     shift = make_shift(inst, "06:00", "14:00", full_time=True, breaks=[("10:00", "10:30")])
 
 All the rules on the shifts (start times, durations, breaks, when part-time shifts can be worked) are encoded in the
-enumeration: a shift that violates them is simply not in the list. Slots are on the model grid of the instance.
+enumeration. Slots are on the model grid of the instance.
 """
 import dataclasses
 from typing import Optional
@@ -20,10 +20,10 @@ from app.services.planning.instance import Instance
 @dataclasses.dataclass(frozen=True)
 class Shift:
     """
-    A shift type: the staff working it are at work in the slots [start, end) except those of `breaks`.
+    A shift type: the staff working it are at work in the slots [start, end) except those of breaks.
         start, end   first slot and slot after the last one (model grid)
         full_time    counts for the minimum number of full-time shifts
-        breaks       slots in [start, end) in which the staff are not at work (they are paid)
+        breaks       slots in [start, end) in which the staff are not at work
         name         e.g. "06:00-14:00 FT b10:00"
     """
     start: int
@@ -40,7 +40,7 @@ class Shift:
 
     @property
     def paid(self) -> int:
-        """Paid length in slots, from the start to the end (breaks included)."""
+        """Paid length in slots, from the start to the end."""
         return self.end - self.start
 
     def cover(self, T: int) -> np.ndarray:
@@ -50,16 +50,13 @@ class Shift:
         c[list(self.breaks)] = False
         return c
 
-
 def _hhmm(inst: Instance, slot: int) -> str:
     minutes = int(round(inst.time(slot) / pd.Timedelta(minutes=1)))
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
-
 def _name(inst: Instance, start: int, end: int, full_time: bool, breaks) -> str:
     name = f"{_hhmm(inst, start)}-{_hhmm(inst, end)} {'FT' if full_time else 'PT'}"
     return name + (f" b{_hhmm(inst, min(breaks))}" if breaks else "")
-
 
 def make_shift(inst: Instance, start: str, end: str, full_time: bool, breaks=(), name: Optional[str] = None) -> Shift:
     """One shift from clock times ("HH:MM"; end may be "24:00"); breaks = [(start, end), ...] of clock times."""
@@ -68,7 +65,6 @@ def make_shift(inst: Instance, start: str, end: str, full_time: bool, breaks=(),
         raise ValueError(f"shift {start}-{end} is outside the model horizon ({_hhmm(inst, 0)}-24:00)")
     b = tuple(t for bs, be in breaks for t in range(inst.slot(bs), inst.slot(be)))
     return Shift(s, e, bool(full_time), b, name or _name(inst, s, e, full_time, b))
-
 
 def enumerate_shifts(inst: Instance, durations: dict, step_minutes: float = 30, starts: Optional[tuple] = None,
                      part_time_starts: Optional[tuple] = None, breaks: Optional[dict] = None) -> list:

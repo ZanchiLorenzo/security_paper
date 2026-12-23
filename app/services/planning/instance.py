@@ -2,16 +2,13 @@
 Planning instance: the data shared by the sizing and the rostering model.
 
     inst = Instance(arrivals, server_registry, service_hours=("04:00", "21:40"))
-    budget_ratio(inst, hours_week)          beta of the paper, before any solver
-    hours_for_ratio(inst, 1.05)             the weekly budget of hours that gives a budget ratio
+    budget_ratio(inst, hours_week)          gives the budget ratio for a given instance and budgets
+    hours_for_ratio(inst, 1.05)             gives the weekly budget of hours for a given budget ratio
 
-Grid. arrivals is the DataFrame days x slots of preprocessing.get_flights (index = days, columns = slot start as time of
-day). The model horizon goes from the first slot with arrivals or with required service (over all the days) to midnight:
-the earlier slots are dropped. `off` is the first slot of the model on the day grid; every slot index of the planning
-package (inst.a, inst.service, the columns of the models) is on the model grid, slot 0 = slot `off` of the day.
-
-Lanes. The lanes of the registry, in priority order, grouped by rate, service-time distribution and staff per lane: the
-lanes of a group are interchangeable (LaneGroup).
+arrivals is the DataFrame days x slots of preprocessing.get_flights (index = days, columns = slot start as time of day). 
+The model horizon goes from the first slot with arrivals or with required service to midnight. Every slot index of the planning
+package (inst.a, inst.service, the columns of the models) is on the model grid.
+The registry contains the lanes, with priority and precessing parameters. The lanes of a group are interchangeable (LaneGroup).
 """
 import dataclasses
 from typing import Optional
@@ -38,7 +35,6 @@ class LaneGroup:
 
 class Instance:
     """
-    Days, slots, arrivals, lanes and service hours (see the module docstring).
         days, N          days of the horizon
         T, off           slots of the model, first slot of the model on the day grid
         delta            slot length [h]; slot_minutes = the same in minutes
@@ -47,7 +43,7 @@ class Instance:
         service          (N, T) True in the slots in which at least one lane must be open
         labels, rates    lanes in priority order, {lane: pax per slot}
         groups           [LaneGroup], ordered by the priority of their first lane
-        mu_bar           mean rate of a lane [pax per slot], weighted by priority (paper, Equation mubar)
+        mu_bar           mean rate of a lane [pax per slot], weighted by priority
         sigma_bar        mean staff per lane, weighted in the same way
     """
 
@@ -120,12 +116,11 @@ class Instance:
         """Time of day at which slot `slot` of the model grid starts (slot T = midnight)."""
         return self.tod[0] + slot * pd.Timedelta(minutes=self.slot_minutes)
 
-
-# -- budget ratio
+# budget ratio
 def budget_ratio(inst: Instance, hours_week: Optional[float] = None, hours_day: Optional[float] = None,
                  eta: float = 1.0) -> float:
     """
-    beta of the paper: capacity that the budgets can provide / total demand. A budget that is not given is infinite.
+    capacity that the budgets can provide / total demand. A budget that is not given is infinite.
         U_bar = min{H_week, N min{H_day, delta eta M T}} / (delta eta)      lane-slots the budgets allow
         beta  = mu_bar U_bar / sum(a)
     eta = 1 for the sizing model (budgets in lane-hours), sigma_bar for the rostering model (budgets in staff-hours).
@@ -135,7 +130,6 @@ def budget_ratio(inst: Instance, hours_week: Optional[float] = None, hours_day: 
     h_day = lanes_day if hours_day is None else min(float(hours_day), lanes_day)
     h_week = inst.N * h_day if hours_week is None else min(float(hours_week), inst.N * h_day)
     return inst.mu_bar * h_week / (inst.delta * eta) / inst.pax
-
 
 def hours_for_ratio(inst: Instance, ratio: float, eta: float = 1.0) -> float:
     """

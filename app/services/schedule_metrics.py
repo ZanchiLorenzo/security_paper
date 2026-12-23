@@ -128,8 +128,9 @@ def day_table(res: ScheduleResult, drain_rate: Optional[float] = None, refine: i
         w = res.windows[res.windows["day"] == day]
 
         c = res.df_curves[day]
-        fluid = fluid_stats(c["demand"].to_numpy(float), c["processing"].to_numpy(float), res.bin_minutes, refine, drain_rate,
-                       lanes=c["servers"].map(len).to_numpy(float))
+        # fluid = fluid_stats(c["demand"].to_numpy(float), c["processing"].to_numpy(float), res.bin_minutes, refine, drain_rate,
+        #                lanes=c["servers"].map(len).to_numpy(float))
+        fluid={} # no fluid evaluation
 
         staff = {}
         if res.shifts is not None:                                       # rostering: the shifts of the day

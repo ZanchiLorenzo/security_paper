@@ -1,12 +1,10 @@
 """
-HiGHS (through pyomo appsi) for the planning MILPs, with the progress of the solver.
+HiGHS for the planning MILPs, with the progress of the solver.
 
     tc, bound = solve(m, "min", time_limit=60, mip_gap=0.0, verbose=False, progress=rec)
 
-progress = Progress(variables) records, while the solver runs (HiGHS callbacks), every improving solution (the values of
-`variables`) and the best bound at most once per SAMPLE_SECONDS: one long run tells where a shorter time limit would have
-stopped. It needs a highspy with callbacks and uses two private attributes of pyomo's appsi interface (_solver_model,
-_pyomo_var_to_solver_var_map).
+progress = Progress(variables) records, while the solver runs (HiGHS callbacks), every improving solution 
+(the values of `variables`) and the best bound at most once per SAMPLE_SECONDS. 
 """
 import logging
 from typing import Optional
@@ -15,16 +13,13 @@ import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
 
-SAMPLE_SECONDS = 1.0         # the bound is recorded at most once per SAMPLE_SECONDS
-
+SAMPLE_SECONDS = 1.0
 
 class MILPInfeasible(RuntimeError):
     """Proved infeasible: the budgets cannot cover the service hours (or the other constraints of the model)."""
 
-
 class MILPNoSolution(RuntimeError):
     """Time limit reached without any feasible solution: unknown, not proved infeasible."""
-
 
 class Progress:
     """Incumbents and bounds of HiGHS while it runs. variables = {name: [pyomo variables]} to record at every incumbent."""
@@ -62,7 +57,6 @@ class Progress:
         return pd.DataFrame(self.log, columns=["time_s", "objective", "bound"]).sort_values(
             "time_s", kind="stable").reset_index(drop=True)
 
-
 def solve(m, sense: str, time_limit: Optional[float] = None, mip_gap: float = 0.0, verbose: bool = False,
           progress: Optional[Progress] = None):
     """
@@ -98,7 +92,6 @@ def solve(m, sense: str, time_limit: Optional[float] = None, mip_gap: float = 0.
     except Exception:
         bound = float("nan")
     return tc, bound
-
 
 def relative_gap(objective: float, bound: float) -> float:
     """|objective - bound| / |objective|, nan if it is not defined."""

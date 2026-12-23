@@ -12,5 +12,5 @@ Planning of the security lanes over a week (paper, Sections "Planning models" an
 from app.services.planning.instance import Instance, budget_ratio, hours_for_ratio
 from app.services.planning.shifts import Shift, make_shift, enumerate_shifts
 from app.services.planning.models import SizingModel, RosteringModel
-from app.services.planning.methods import solve_queue, solve_coverage, incumbent
+from app.services.planning.methods import solve_queue, solve_coverage, incumbent, min_hours
 from app.services.planning.solver import MILPInfeasible, MILPNoSolution

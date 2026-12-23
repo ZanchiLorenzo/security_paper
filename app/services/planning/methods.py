@@ -1,10 +1,11 @@
 """
-The two solution methods (paper, Section "Solution methods"). Each takes a planning model (sizing or rostering), lets it
-add its variables and constraints (model.build), and adds only the variables and constraints of its objective.
+The two solution methods. Each takes a planning model (sizing or rostering), 
+lets it add its variables and constraints (model.build), and adds only the variables and constraints of its objective.
 
     res = solve_queue(model, drain_rate=100, time_limit=600, progress=True)
     res = solve_coverage(model, theta=0.0, time_limit=60)
     res_t = incumbent(model, res, 30)            # with progress=True: the best schedule after 30 s
+    h = min_hours(model)                         # smallest weekly budget with which the model is feasible
 
 Queue minimization: total waiting time of a fluid FIFO queue (flow balance Q_t >= Q_{t-1} + a_t - c_t), with a drain of
 rate d after the last lane of the day closes and E extra slots after midnight in which only the drain works.
@@ -27,14 +28,12 @@ import pyomo.environ as pyo
 from app.services.planning.solver import Progress, relative_gap, solve
 from app.services.results import ScheduleResult
 
-EPS = 1e-6       # cost of one window or shift, in the units of the objective: only breaks ties
-
+EPS = 1e-6
 
 def _counts(m, model) -> np.ndarray:
     """(N, C) counts of the solved model."""
     counts = np.array([[pyo.value(m.x[n, c]) for c in range(model.C)] for n in range(model.inst.N)])
     return np.rint(counts).astype(int)
-
 
 def _run(m, model, method: str, sense: str, time_limit, mip_gap, verbose, progress: bool, info_of) -> ScheduleResult:
     """Solve m, then build the result; info_of(m) gives the keys of the method."""
@@ -53,26 +52,25 @@ def _run(m, model, method: str, sense: str, time_limit, mip_gap, verbose, progre
         extras = dict(progress=rec.table(), incumbents=rec.incumbents, sense=sense)
     return model.result(method, counts, info, extras)
 
-
 def solve_queue(model, drain_rate: float, time_limit: Optional[float] = None, mip_gap: float = 0.0,
                 progress: bool = False, verbose: bool = False) -> ScheduleResult:
     """
-    Queue minimization on a planning model (paper, Section "Queue minimization").
+    Queue minimization on a planning model.
     drain_rate: pax per hour served once all the lanes of the day are closed (also after midnight).
     """
     if drain_rate is None or drain_rate <= 0:
         raise ValueError("drain_rate must be positive (pax per hour)")
     inst = model.inst
     N, T, G = inst.N, inst.T, inst.G
-    d = float(drain_rate) * inst.delta                                   # pax per slot served by the drain
-    E = int(math.ceil(float(inst.a.sum(axis=1).max()) / d - 1e-9))        # slots after midnight: the drain clears any queue
+    d = float(drain_rate) * inst.delta                                      # pax per slot served by the drain
+    E = int(math.ceil(float(inst.a.sum(axis=1).max()) / d - 1e-9))          # slots after midnight: the drain clears any queue
     a = np.concatenate([inst.a, np.zeros((N, E))], axis=1)
 
     m = pyo.ConcreteModel()
     u = model.build(m)
     m.ext = pyo.RangeSet(0, T + E - 1)
-    m.Q = pyo.Var(m.days, m.ext, domain=pyo.NonNegativeReals)            # queue at the end of every slot
-    m.z = pyo.Var(m.days, pyo.RangeSet(0, T - 1), domain=pyo.Binary)      # 1 if the drain is active in the slot
+    m.Q = pyo.Var(m.days, m.ext, domain=pyo.NonNegativeReals)               # queue at the end of every slot
+    m.z = pyo.Var(m.days, pyo.RangeSet(0, T - 1), domain=pyo.Binary)        # 1 if the drain is active in the slot
 
     def capacity(n, t):
         if t >= T:                                                       # after midnight: only the drain
@@ -102,11 +100,10 @@ def solve_queue(model, drain_rate: float, time_limit: Optional[float] = None, mi
 
     return _run(m, model, "queue", "min", time_limit, mip_gap, verbose, progress, info_of)
 
-
 def solve_coverage(model, theta: float = 0.0, time_limit: Optional[float] = None, mip_gap: float = 0.0,
                    progress: bool = False, verbose: bool = False) -> ScheduleResult:
     """
-    Coverage maximization on a planning model (paper, Section "Coverage maximization").
+    Coverage maximization on a planning model.
     theta in [0, 1]: cost of a lane open for a slot, in units of covered load (0 = pure coverage).
     """
     if not 0 <= theta <= 1:
@@ -132,6 +129,26 @@ def solve_coverage(model, theta: float = 0.0, time_limit: Optional[float] = None
 
     return _run(m, model, "coverage", "max", time_limit, mip_gap, verbose, progress, info_of)
 
+def min_hours(model, full_time_share: float = 0.0, time_limit: Optional[float] = 60.0) -> float:
+    """
+    Smallest weekly budget [h] (lane-hours in sizing, staff-hours in rostering) with which the model is feasible: its
+    constraints without the budgets (service, minimum number of full-time shifts, consistency across days). With
+    full_time_share > 0 the minimum number of full-time shifts is replaced by: hours of the full-time shifts >= share of
+    all the hours (the budget is what is being sought). Raises MILPInfeasible if no budget is enough.
+    """
+    m = pyo.ConcreteModel()
+    model.build(m)
+    m.budget.deactivate()
+    paid = {(n, c): float(model.hours[c]) * m.x[n, c] for n in range(model.inst.N) for c in range(model.C)}
+    total = pyo.quicksum(paid.values())
+    if full_time_share > 0:
+        if hasattr(m, "full_time"):
+            m.full_time.deactivate()
+        m.share = pyo.Constraint(expr=pyo.quicksum(v for (n, c), v in paid.items() if model.full[c])
+                                 >= full_time_share * total)
+    m.obj = pyo.Objective(expr=total, sense=pyo.minimize)
+    solve(m, "min", time_limit)
+    return float(pyo.value(m.obj))
 
 def incumbent(model, res: ScheduleResult, t: float) -> Optional[ScheduleResult]:
     """
